@@ -82,7 +82,7 @@ async def invoke_agent(role: str, messages: list[dict[str,str]], routes: dict[st
             attempts.append({"provider":provider,"status":"invalid_route"})
             continue
         try:
-            result=await call_provider(provider,model,messages,max_tokens,role)
+            result=await call_provider(provider,model,messages,max_tokens,route.get("credential_agent",role))
             result["agent"]=role
             result["fallbacks_used"]=len(attempts)
             result["attempts"]=attempts

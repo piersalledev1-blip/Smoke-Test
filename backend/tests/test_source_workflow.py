@@ -1,0 +1,43 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from smoke_test.source_workflow import decide, parse_json, safe_file
+
+
+class SourceWorkflowUnitTests(unittest.TestCase):
+    def test_agent_json_response_extracts_object(self):
+        self.assertEqual(parse_json('result: {"approved": true}'), {"approved": True})
+
+    def test_patch_can_only_change_existing_static_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "styles.css").write_text("body{}")
+            self.assertEqual(safe_file(root, "styles.css").name, "styles.css")
+            with self.assertRaises(ValueError):
+                safe_file(root, "../outside.css")
+            (root / "run.py").write_text("print('no')")
+            with self.assertRaises(ValueError):
+                safe_file(root, "run.py")
+
+
+class LayaDecisionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_laya_choice_is_recorded_as_run_evidence(self):
+        report = {}
+        with patch("smoke_test.orchestrator.request_decision", new=AsyncMock(return_value={"response": {"action": "inspect", "reason": "One finding needs diagnosis."}})), \
+             patch("smoke_test.source_workflow.event") as event, patch("smoke_test.source_workflow.save_run"):
+            action = await decide("run-id", "baseline", ["inspect", "complete"], {"findings": ["overflow"]}, {}, report)
+        self.assertEqual(action, "inspect")
+        self.assertEqual(report["laya_decisions"][0]["stage"], "baseline")
+        event.assert_called_once()
+
+    async def test_laya_cannot_choose_unlisted_action(self):
+        with patch("smoke_test.orchestrator.request_decision", new=AsyncMock(return_value={"response": {"action": "repair", "reason": ""}})), \
+             patch("smoke_test.source_workflow.event"), patch("smoke_test.source_workflow.save_run"):
+            with self.assertRaises(ValueError):
+                await decide("run-id", "baseline", ["inspect", "complete"], {}, {}, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

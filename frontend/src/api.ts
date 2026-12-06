@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
-export type RunStatus = "queued" | "running" | "completed" | "failed" | "blocked";
+export type RunStatus = "queued" | "running" | "completed" | "completed_with_issues" | "failed" | "blocked";
 export type RunRecord = {id:string;input_type:string;target:string;status:RunStatus;created_at:string;updated_at:string;summary?:string;findings_count?:number;report?:Record<string,unknown>};
 export type Health = {status:string;version:string;browser_worker:boolean;keyring:boolean};
+export type RunEvent = {id:number;occurred_at:string;phase:string;message:string;details:Record<string,unknown>};
 const isDesktop=window.location.protocol==="tauri:"||window.location.hostname==="tauri.localhost";
 const API=isDesktop?"http://127.0.0.1:8000/api":"/api";
 async function request<T>(path:string,init?:RequestInit):Promise<T>{
@@ -11,10 +12,17 @@ async function request<T>(path:string,init?:RequestInit):Promise<T>{
 }
 export async function restartLocalBackend(){return invoke("restart_backend");}
 export const api={
+ evidenceUrl:(runId:string,filename:string)=>API+"/runs/"+encodeURIComponent(runId)+"/evidence/"+encodeURIComponent(filename),
  health:()=>request<Health>("/health"),
  runs:()=>request<RunRecord[]>("/runs"),
  run:(id:string)=>request<RunRecord>("/runs/"+id),
- createUrlRun:(url:string)=>request<RunRecord>("/runs",{method:"POST",body:JSON.stringify({input_type:"url",target:url})}),
+ runEvents:(id:string)=>request<RunEvent[]>("/runs/"+id+"/events"),
+ repairRun:(id:string)=>request<RunRecord>("/runs/"+id+"/repair",{method:"POST"}),
+ deleteRunImages:(id:string)=>request<any>("/runs/"+id+"/images",{method:"DELETE"}),
+ deleteAllRunImages:()=>request<any>("/runs/images",{method:"DELETE"}),
+ clearRuns:()=>request<any>("/runs",{method:"DELETE"}),
+ createUrlRun:(url:string)=>request<RunRecord>("/runs",{method:"POST",body:JSON.stringify({input_type:"url",target:url,mode:"visual"})}),
+ createLocalProject:(path:string)=>request<RunRecord>("/local-project",{method:"POST",body:JSON.stringify({path})}),
  upload:(file:File,inputType:"project"|"apk")=>{const body=new FormData();body.append("file",file);body.append("input_type",inputType);return request<RunRecord>("/uploads",{method:"POST",body});},
  settings:()=>request<any>("/settings"),
  usage:()=>request<any>("/usage"),

@@ -1,124 +1,183 @@
-const dns = require("node:dns").promises;
-const net = require("node:net");
-const os = require("node:os");
-const path = require("node:path");
-const fs = require("node:fs");
-const modulePath = process.env.SMOKE_TEST_PLAYWRIGHT_MODULE || path.resolve(__dirname, "../../frontend/node_modules/playwright");
-const { chromium } = require(modulePath);
+const dns=require("node:dns").promises,net=require("node:net"),os=require("node:os"),path=require("node:path"),fs=require("node:fs"),crypto=require("node:crypto");
+const modulePath=process.env.SMOKE_TEST_PLAYWRIGHT_MODULE||path.resolve(__dirname,"../../frontend/node_modules/playwright");
+const {chromium}=require(modulePath);
+function n4(ip){return ip.split(".").reduce((n,p)=>((n<<8)|Number(p))>>>0,0)>>>0}
+function in4(ip,b,bits){const m=bits===0?0:(0xffffffff<<(32-bits))>>>0;return(n4(ip)&m)===(n4(b)&m)}
+function pub(ip){const v=net.isIP(ip);if(v===4){const blocks=[["0.0.0.0",8],["10.0.0.0",8],["100.64.0.0",10],["127.0.0.0",8],["169.254.0.0",16],["172.16.0.0",12],["192.0.0.0",24],["192.0.2.0",24],["192.168.0.0",16],["198.18.0.0",15],["198.51.100.0",24],["203.0.113.0",24],["224.0.0.0",4],["240.0.0.0",4]];return!blocks.some(([b,k])=>in4(ip,b,k))}
+if(v===6){const x=ip.toLowerCase();if(x.startsWith("::ffff:")){const m=x.slice(7);if(net.isIP(m)===4)return pub(m)}return!(x==="::"||x==="::1"||x.startsWith("fc")||x.startsWith("fd")||x.startsWith("fe8")||x.startsWith("fe9")||x.startsWith("fea")||x.startsWith("feb")||x.startsWith("ff"))}return false}
+async function safeUrl(raw){const u=new URL(raw);if(!["http:","https:"].includes(u.protocol))return false;const h=u.hostname.replace(/^\[|\]$/g,"");if(process.env.SMOKE_TEST_ALLOW_LOCALHOST==="1"&&["localhost","127.0.0.1","::1"].includes(h))return true;const a=net.isIP(h)?[h]:(await dns.lookup(h,{all:true,verbatim:true})).map(x=>x.address);return a.length>0&&a.every(pub)}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function safeLabel(s){return String(s||"").replace(/[^a-z0-9_-]+/gi,"-").slice(0,70)||"page"}
+function emit(phase,message,details={}){process.stderr.write("SMOKE_EVENT "+JSON.stringify({phase,message,details,at:new Date().toISOString()})+"\n")}
+async function main(){
+ const input=JSON.parse(process.argv[2]),target=input.target,mode="visual";
+ emit("browser","Starting Playwright "+mode+" session");
+ if(!(await safeUrl(target)))throw Error("Target resolved to a private or unsupported network address.");
+ const cache=path.join(os.homedir(),".cache","ms-playwright"),launch={headless:mode==="background"};
+ if(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE&&fs.existsSync(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE))launch.executablePath=process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
+ else if(!fs.existsSync(chromium.executablePath())){const c=[];if(fs.existsSync(cache))for(const d of fs.readdirSync(cache).filter(x=>x.startsWith("chromium-")))for(const rel of ["chrome-linux64/chrome","chrome-linux/chrome","chrome-win/chrome.exe"]){const f=path.join(cache,d,rel);if(fs.existsSync(f))c.push({f,t:fs.statSync(f).mtimeMs})}c.sort((a,b)=>b.t-a.t);if(c.length)launch.executablePath=c[0].f}
+ const browser=await chromium.launch(launch);
+ try{
+  const context=await browser.newContext({viewport:{width:1440,height:900},serviceWorkers:"block",acceptDownloads:false});
+  const page=await context.newPage(),consoleErrors=[],pageErrors=[],failedRequests=[],blockedMutations=[],findings=[],screenshots=[],actions=[],forms=[],dialogs=[],uiStates=[],seenUiStates=new Set(),interactionFailureShots=new Map();let blockFormNavigation=false;
+  page.on("dialog",async dialog=>{dialogs.push({type:dialog.type(),message:dialog.message().slice(0,500),action:"dismissed safely"});await dialog.dismiss().catch(()=>{})});
+  await context.addInitScript(()=>{window.__smokeFormSubmits=[];document.addEventListener("submit",event=>{const f=event.target;window.__smokeFormSubmits.push({action:f.action||location.href,method:(f.method||"get").toUpperCase(),form:f.getAttribute("name")||f.id||"form"})},true)});
+  await context.route("**/*",async route=>{const request=route.request(),method=request.method(),u=request.url();if(blockFormNavigation&&request.isNavigationRequest()){blockedMutations.push({method,url:u.slice(0,500),reason:"Form navigation was intercepted safely"});blockFormNavigation=false;return route.abort("blockedbyclient")}if(!["GET","HEAD","OPTIONS"].includes(method)){blockedMutations.push({method,url:u.slice(0,500),reason:"Read-only test policy"});return route.abort("blockedbyclient")}if(u.startsWith("data:")||u.startsWith("blob:")||u.startsWith("about:"))return route.continue();if(!u.startsWith("http://")&&!u.startsWith("https://"))return route.abort("blockedbyclient");try{if(!(await safeUrl(u)))return route.abort("blockedbyclient");if(process.env.SMOKE_TEST_LOCAL_ORIGIN&&new URL(u).origin!==process.env.SMOKE_TEST_LOCAL_ORIGIN)return route.abort("blockedbyclient")}catch(_){return route.abort("blockedbyclient")}return route.continue()});
+  let protocolCheck={https:{tested:false,enabled:null},http:{tested:false,enabled:null}},selectedTarget=target,response=null;
+  if(input.detect_scheme){
+   const origin=new URL(target),host=origin.host,paths=origin.pathname+origin.search+origin.hash;
+   const candidates=["https:","http:"].map(scheme=>{const u=new URL(scheme+"//"+host+paths);return{scheme:u.protocol.slice(0,-1),url:u.href}});
+   for(const candidate of candidates){emit("protocol_check","Checking whether "+candidate.scheme.toUpperCase()+" is available",{host});protocolCheck[candidate.scheme].tested=true;
+    try{if(!(await safeUrl(candidate.url)))throw new Error("Host resolves to a private or unsupported address.");const probe=await page.goto(candidate.url,{waitUntil:"domcontentloaded",timeout:18000});await page.waitForLoadState("networkidle",{timeout:1500}).catch(()=>{});protocolCheck[candidate.scheme]={tested:true,enabled:true,status:probe?probe.status():null,redirected_to:page.url()};}
+    catch(e){protocolCheck[candidate.scheme]={tested:true,enabled:false,error:String(e).slice(0,240)};}
+   }
+   selectedTarget=protocolCheck.https.enabled?candidates[0].url:protocolCheck.http.enabled?candidates[1].url:"";
+   if(!selectedTarget)throw Error("The domain could not be reached over HTTP or HTTPS.");
+   emit("protocol_check","Selected "+new URL(selectedTarget).protocol.slice(0,-1).toUpperCase()+" for the visible audit",{https:protocolCheck.https.enabled,http:protocolCheck.http.enabled});
+  }
+  page.on("console",m=>{if(m.type()==="error")consoleErrors.push(m.text().slice(0,500))});
+  page.on("pageerror",e=>pageErrors.push(String(e).slice(0,500)));
+  page.on("requestfailed",r=>failedRequests.push((r.method()+" "+r.url()+" — "+(r.failure()?.errorText||"failed")).slice(0,500)));
+  const codeResources=[],codeTasks=[],capturedPages=[],assetManifest=[],seenAssetUrls=new Set();let codeBudget=75000,captureBytes=0,captureTruncated=false;const captureDir=input.capture_dir||null;if(captureDir)fs.mkdirSync(captureDir,{recursive:true});
+  function assetRelative(url){const u=new URL(url),host=(u.host||u.hostname).replace(/[^a-z0-9.-]/gi,"_");let pathname=decodeURIComponent(u.pathname);pathname=path.posix.normalize("/"+pathname).replace(/^\/+/,"");if(!pathname||pathname.includes(".."))pathname="asset";let ext=path.posix.extname(pathname).toLowerCase();if(!/\.[a-z0-9]{1,8}$/.test(ext))ext="";if(u.search){const digest=crypto.createHash("sha1").update(url).digest("hex").slice(0,10);pathname=pathname.slice(0,pathname.length-ext.length)+"-"+digest+ext;}return "assets/"+host+"/"+pathname}
+  page.on("response",res=>{const req=res.request(),url=res.url(),type=req.resourceType();if(!["script","stylesheet","image","font"].includes(type)||res.status()<200||res.status()>=300)return;let dedupeKey;try{const parsed=new URL(url);parsed.hash="";dedupeKey=parsed.href}catch(_){return}if(seenAssetUrls.has(dedupeKey))return;seenAssetUrls.add(dedupeKey);codeTasks.push((async()=>{try{if(!(await safeUrl(url)))return;const headers=await res.allHeaders(),length=Number(headers["content-length"]||0);if(length>8_000_000||captureBytes+length>25*1024*1024||assetManifest.length>=250){captureTruncated=true;return;}const body=await res.body();if(body.length>8_000_000||captureBytes+body.length>25*1024*1024){captureTruncated=true;return;}captureBytes+=body.length;let local_path=assetRelative(url);assetManifest.push({url,local_path,kind:type,bytes:body.length,content_type:headers["content-type"]||""});if(captureDir){const file=path.join(captureDir,local_path);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,body);}if(["script","stylesheet"].includes(type)&&body.length<=22000&&body.length<=codeBudget){codeBudget-=body.length;codeResources.push({url,kind:type,bytes:body.length,content:body.toString("utf8")});}}catch(_){}})())});
+  blockedMutations.length=0;
+  emit("navigate","Opening the target page in the visible browser",{url:selectedTarget});response=await page.goto(selectedTarget,{waitUntil:"domcontentloaded",timeout:35000});await page.waitForLoadState("networkidle",{timeout:5000}).catch(()=>{});await sleep(700);
+  const title=await page.title(),finalUrl=page.url(),baseOrigin=new URL(finalUrl).origin;
+  capturedPages.push({url:finalUrl,title,html:await page.content()});
+  emit("page","Loaded "+(title||new URL(finalUrl).hostname),{status:response?response.status():null});
+  const evidence=input.evidence_dir;fs.mkdirSync(evidence,{recursive:true});
+  async function shot(name){try{const f=path.join(evidence,name+".png");await page.screenshot({path:f,fullPage:false,animations:"disabled",timeout:10000});screenshots.push({name,path:f,viewport:page.viewportSize(),url:page.url()});return f}catch(e){return null}}
+  const imageSnips=[],seenImageSources=new Set();async function snipImages(screen){if(imageSnips.length>=16)return;const items=await page.locator("img").evaluateAll(xs=>xs.map((x,i)=>{const r=x.getBoundingClientRect(),s=getComputedStyle(x);return{index:i,src:x.currentSrc||x.src||"",alt:x.alt||"",width:x.naturalWidth,height:x.naturalHeight,display_width:Math.round(r.width),display_height:Math.round(r.height),object_fit:s.objectFit,border_radius:s.borderRadius}}).filter(x=>x.src&&x.width>0&&x.height>0));for(const item of items){if(imageSnips.length>=16)break;let key=item.src;try{const u=new URL(key);u.hash="";key=u.href}catch(_){}if(seenImageSources.has(key))continue;seenImageSources.add(key);const name="image-crop-"+String(imageSnips.length+1).padStart(2,"0"),file=path.join(evidence,name+".png");try{await page.locator("img").nth(item.index).screenshot({path:file,timeout:3500,animations:"disabled"});imageSnips.push({name,path:file,url:screen.url,source:item.src,alt:item.alt,source_dimensions:{width:item.width,height:item.height},display_dimensions:{width:item.display_width,height:item.display_height},object_fit:item.object_fit,border_radius:item.border_radius,crop_method:"Rendered element bounds; browser preserves CSS crop and rounded corners"})}catch(_){}}}
+  await shot("00-initial-desktop");
+  await snipImages({url:finalUrl,title});
+  const dimensions=[{width:1440,height:900},{width:1280,height:800},{width:1024,height:768},{width:768,height:1024},{width:430,height:932},{width:390,height:844},{width:360,height:800}];
+  const responsive=[],screenIssueShots=new Map();
+  emit("responsive","Checking overflow and visible-control fit across "+dimensions.length+" viewport sizes");
+  async function checkResponsive(screen){
+   for(const vp of dimensions){await page.setViewportSize(vp);await sleep(180);const first=await page.evaluate(()=>{const doc=document.documentElement,controls=[...document.querySelectorAll("button,a[href],input,select,textarea,[role=button],[role=link],[role=tab]")].filter(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return s.display!=="none"&&s.visibility!=="hidden"&&r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight});return{docWidth:doc.scrollWidth,bodyWidth:document.body.scrollWidth,overflow:doc.scrollWidth>innerWidth+2,clipped:controls.filter(e=>{const r=e.getBoundingClientRect();return r.left < -2||r.right > innerWidth+2}).slice(0,8).map(e=>(e.getAttribute("aria-label")||e.innerText||e.getAttribute("title")||e.tagName).trim().slice(0,90))}});let m=first;if(first.overflow||first.clipped.length){await sleep(350);m=await page.evaluate(()=>{const doc=document.documentElement,controls=[...document.querySelectorAll("button,a[href],input,select,textarea,[role=button],[role=link],[role=tab]")].filter(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return s.display!=="none"&&s.visibility!=="hidden"&&r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight});return{docWidth:doc.scrollWidth,bodyWidth:document.body.scrollWidth,overflow:doc.scrollWidth>innerWidth+2,clipped:controls.filter(e=>{const r=e.getBoundingClientRect();return r.left < -2||r.right > innerWidth+2}).slice(0,8).map(e=>(e.getAttribute("aria-label")||e.innerText||e.getAttribute("title")||e.tagName).trim().slice(0,90))}})}
+    const confirmedOverflow=first.overflow&&m.overflow,confirmedClipping=first.clipped.length>0&&m.clipped.length>0;const entry={...vp,url:screen.url,title:screen.title,docWidth:m.docWidth,bodyWidth:m.bodyWidth,overflow:m.overflow,clipped_controls:m.clipped,confirmed:{overflow:confirmedOverflow,controls_fit:!confirmedClipping}};responsive.push(entry);emit("viewport",confirmedOverflow||confirmedClipping?"Confirmed responsive issue at "+vp.width+"px":"Responsive checks passed at "+vp.width+"px",{width:vp.width,screen:screen.title,overflow:confirmedOverflow,clippedControls:confirmedClipping});
+    if(confirmedOverflow||confirmedClipping){const issueKey=screen.state_key||screen.url,screenshot="responsive-"+safeLabel(screen.title);if(!screenIssueShots.has(issueKey)){screenIssueShots.set(issueKey,screenshot);await shot(screenshot)}if(confirmedOverflow)findings.push({severity:"medium",title:"Horizontal overflow at "+vp.width+"px",url:screen.url,steps:["Open "+screen.url,"Set the viewport to "+vp.width+"×"+vp.height+"px","Repeat the layout measurement after 350ms"],actual:"Document width "+m.docWidth+"px exceeds viewport "+vp.width+"px in both measurements.",expected:"No horizontal page overflow at this viewport.",screenshot,confirmed:true});if(confirmedClipping)findings.push({severity:"medium",title:"Visible controls clipped at "+vp.width+"px",url:screen.url,steps:["Open "+screen.url,"Set the viewport to "+vp.width+"×"+vp.height+"px","Repeat the control-boundary measurement after 350ms"],actual:"Visible controls extend outside the viewport: "+m.clipped.join(", "),expected:"Interactive controls should fit within the visible page width.",screenshot,confirmed:true})}
+   }
+   await page.setViewportSize({width:1440,height:900});await page.evaluate(()=>window.scrollTo(0,0));
+  }
+  await checkResponsive({url:finalUrl,title});
+  async function captureUiState(screen,type,label){
+   const key=crypto.createHash("sha1").update(screen.url+"|"+type+"|"+label).digest("hex").slice(0,12);if(seenUiStates.has(key))return uiStates.find(x=>x.key===key);seenUiStates.add(key);
+   const rawStateHtml=await page.content();const state={key,type,label:String(label||type).slice(0,160),url:screen.url,title:screen.title+" — "+String(label||type).slice(0,80),html:rawStateHtml.replace(/\sdata-smoke-audit-target="[^"]*"/g,"")};uiStates.push(state);
+   emit("ui_state","Opened a visible "+type+" state: "+state.label,{screen:screen.title,state_key:key});
+   await shot("ui-state-"+key);
+   if(type==="dialog")await checkResponsive({url:screen.url,title:state.title,state_key:"ui-state-"+key});
+   return state;
+  }
+  async function exerciseSafeControls(screen){
+   const selector="button,[role=button],summary,[role=tab],select,[role=combobox],[aria-haspopup]",controls=page.locator(selector);
+   const controlIds=await controls.evaluateAll(xs=>xs.map((e,i)=>{const id="smoke-control-"+i;e.setAttribute("data-smoke-audit-target",id);return id}));
+   const count=Math.min(controlIds.length,60);
+   for(let i=0;i<count;i++){
+    const el=page.locator('[data-smoke-audit-target="'+controlIds[i]+'"]');let meta;try{meta=await el.evaluate(e=>({tag:e.tagName.toLowerCase(),type:(e.getAttribute("type")||"").toLowerCase(),label:(e.getAttribute("aria-label")||e.innerText||e.getAttribute("title")||"").trim().slice(0,100),href:e.href||"",disabled:!!e.disabled,visible:(()=>{const r=e.getBoundingClientRect();for(let n=e;n&&n.nodeType===1;n=n.parentElement){const s=getComputedStyle(n);if(s.display==="none"||s.visibility==="hidden"||Number(s.opacity)===0||n.getAttribute("aria-hidden")==="true")return false}return r.width>0&&r.height>0})(),role:e.getAttribute("role")||"",expanded:e.getAttribute("aria-expanded"),pressed:e.getAttribute("aria-pressed"),open:!!e.open,value:e.value||"",hasForm:!!e.closest("form"),onchange:e.hasAttribute("onchange")}))}catch(_){continue}
+    if(!meta.visible||meta.disabled)continue;const label=meta.label||meta.tag+" "+i,low=label.toLowerCase();
+    if(!meta.visible){actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:"skipped",reason:"Hidden control; tested when its visible state opens"});continue}
+    if(/password|credit|card number|cvv|purchase|buy now|pay now|delete|remove account|unsubscribe|sign out|log out|place order|checkout|confirm booking|transfer/.test(low)){actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:"skipped",reason:"Potentially sensitive or destructive control"});continue}
+    if(meta.tag==="a"&&meta.href){try{if(new URL(meta.href).origin!==baseOrigin){actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:"skipped",reason:"External navigation"});continue}}catch(_){continue}}
+    if(meta.tag==="button"&&meta.type==="submit"){actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:"skipped",reason:"Covered by the synthetic form test"});continue}
+    if(meta.tag==="select"||meta.role==="combobox"){
+     if(meta.hasForm){actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:"skipped",reason:"Dropdown checked with its form"});continue}
+     if(meta.onchange){actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:"inconclusive",reason:"Dropdown has a page navigation handler; left unchanged"});continue}
+     try{const options=await el.locator("option").evaluateAll(xs=>xs.filter(o=>!o.disabled&&o.value!=="").map(o=>({value:o.value,label:(o.label||o.textContent||"").trim()})));const candidate=options.find(o=>o.value!==meta.value);if(!candidate){actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:"inconclusive",reason:"No alternate safe option is available"});continue}await el.selectOption(candidate.value,{timeout:1500});const selected=await el.inputValue();await el.selectOption(meta.value,{timeout:1500}).catch(()=>{});actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:selected===candidate.value?"select":"inconclusive",observed_change:selected===candidate.value,result:"Selected and restored option: "+candidate.label})}catch(e){actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:"inconclusive",reason:String(e).slice(0,150)})}continue
+    }
+    const before=await el.evaluate(e=>({url:location.href,text:(document.body?.innerText||"").slice(0,8000),expanded:e.getAttribute("aria-expanded"),pressed:e.getAttribute("aria-pressed"),open:!!e.open,classes:String(e.className||""),html:e.outerHTML.slice(0,1600)})).catch(()=>({url:page.url(),text:""}));
+    let clickError=null,attempts=1,timedOutButResponded=false;
+    emit("interaction","Clicking "+label,{screen:screen.title,index:i,attempt:1});
+    try{await el.scrollIntoViewIfNeeded({timeout:1000});await sleep(100);await el.click({timeout:1800})}catch(e){clickError=String(e).slice(0,180);await sleep(450);const observed=await page.evaluate(()=>({url:location.href,text:(document.body?.innerText||"").slice(0,8000)})).catch(()=>({url:page.url(),text:""}));if(observed.url!==screen.url||observed.text!==before.text){clickError=null;timedOutButResponded=true}else{const hit=await el.evaluate(e=>{const r=e.getBoundingClientRect(),x=Math.min(innerWidth-1,Math.max(0,r.left+r.width/2)),y=Math.min(innerHeight-1,Math.max(0,r.top+r.height/2)),top=document.elementFromPoint(x,y);return{visible:r.width>0&&r.height>0&&getComputedStyle(e).visibility!=="hidden"&&getComputedStyle(e).display!=="none",insideViewport:r.right>0&&r.left<innerWidth&&r.bottom>0&&r.top<innerHeight,enabled:!e.disabled,hitTarget:!!top&&(top===e||e.contains(top))}}).catch(()=>({visible:false,insideViewport:false,enabled:false,hitTarget:false}));if(hit.visible&&hit.insideViewport&&hit.enabled&&hit.hitTarget){attempts=2;emit("interaction_retry","Retrying once after the safe click did not reach the control",{screen:screen.title,index:i});try{await el.scrollIntoViewIfNeeded({timeout:1000});await el.click({timeout:1800});clickError=null}catch(e){clickError=String(e).slice(0,180)}}else{actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:"inconclusive",attempts,reason:clickError,hit_test:hit});continue}}}
+    if(clickError){actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:"inconclusive",attempts,reason:clickError});continue}
+    await sleep(250);const after=await el.evaluate(e=>({url:location.href,text:(document.body?.innerText||"").slice(0,8000),expanded:e.getAttribute("aria-expanded"),pressed:e.getAttribute("aria-pressed"),open:!!e.open,classes:String(e.className||""),html:e.outerHTML.slice(0,1600)})).catch(()=>({url:page.url(),text:""}));
+    const changed=after.url!==before.url||before.text!==after.text||before.expanded!==after.expanded||before.pressed!==after.pressed||before.open!==after.open||before.classes!==after.classes||before.html!==after.html;
+    actions.push({index:i,control_id:controlIds[i],screen:screen.url,label,action:"clicked",attempts,observed_change:changed,result:after.url!==screen.url?"Navigation observed":timedOutButResponded?"Page state changed during the click timeout":changed?"Control state changed":"Click dispatched; no visible state change detected"});
+    if(after.url===screen.url&&changed){const overlays=await page.locator('[role="dialog"],[aria-modal="true"],dialog[open],[data-modal][open]').evaluateAll(xs=>xs.filter(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=="hidden"&&s.display!=="none"}).map(e=>(e.getAttribute("aria-label")||e.innerText||e.getAttribute("title")||"Dialog").trim().slice(0,120)));if(overlays.length){const openedState=await captureUiState(screen,"dialog",overlays[0]);await fillSafeForms(screen);openedState.closed=await closeOpenedDialog(screen)}}
+    if(after.url!==screen.url)await page.goto(screen.url,{waitUntil:"domcontentloaded",timeout:12000}).catch(()=>{});
+   }
+  }
+  async function closeOpenedDialog(screen){
+   const selector='[role="dialog"],[aria-modal="true"],dialog[open]';
+   const visible=async()=>page.locator(selector).evaluateAll(xs=>xs.filter(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=="hidden"&&s.display!=="none"&&!e.closest('[aria-hidden="true"]')}).length).catch(()=>0);
+   if(!(await visible()))return true;
+   let closed=false;const buttons=page.locator(selector+" button");
+   for(let i=0;i<Math.min(await buttons.count(),12);i++){const b=buttons.nth(i),label=await b.evaluate(e=>(e.getAttribute("aria-label")||e.innerText||e.title||"").trim()).catch(()=>"");if(!/^(close|cancel|dismiss|×|x)(\s|$)|close|dismiss/i.test(label))continue;try{await b.click({timeout:1500});await sleep(220);closed=(await visible())===0;if(closed)break}catch(_){}}
+   if(!closed){await page.keyboard.press("Escape").catch(()=>{});await sleep(220);closed=(await visible())===0}
+   emit("dialog_close",closed?"Closed the tested dialog safely":"Dialog remains open; no safe close control responded",{screen:screen.title,closed});
+   return closed;
+  }
+  const testedFormKeys=new Set();
+  async function fillSafeForms(screen){
+   const formNodes=page.locator("form"),total=Math.min(await formNodes.count(),30);
+   for(let fi=0;fi<total;fi++){
+    const form=formNodes.nth(fi),formKey=screen.url+"|"+fi+"|"+(await form.evaluate(f=>f.id||f.getAttribute("name")||f.getAttribute("action")||"form").catch(()=>"form"));if(testedFormKeys.has(formKey))continue;testedFormKeys.add(formKey);const fields=form.locator("input,select,textarea"),n=Math.min(await fields.count(),60),fieldResults=[];
+    const validityBefore=await form.evaluate(f=>({valid:f.checkValidity(),invalid:[...f.elements].filter(e=>e.willValidate&&!e.checkValidity()).map(e=>e.name||e.id||e.tagName.toLowerCase()).slice(0,30)})).catch(()=>({valid:null,invalid:[]}));
+    for(let j=0;j<n;j++){
+     const field=fields.nth(j);let meta;try{meta=await field.evaluate(e=>({name:e.name||e.id||e.getAttribute("aria-label")||e.getAttribute("placeholder")||e.tagName.toLowerCase(),tag:e.tagName.toLowerCase(),type:(e.type||e.tagName).toLowerCase(),required:!!e.required,disabled:!!e.disabled,value:!!e.value,min:e.min||"",max:e.max||"",minlength:e.minLength||0,maxlength:e.maxLength||0,pattern:e.pattern||""}))}catch(_){continue}if(meta.disabled)continue;
+     try{
+      if(["password","file","hidden","submit","button","reset"].includes(meta.type)){fieldResults.push({...meta,test:"skipped_sensitive_or_submit"});continue}
+      if(meta.tag==="select"){const options=await field.locator("option").evaluateAll(xs=>xs.filter(x=>!x.disabled&&x.value!=="").map(x=>x.value));if(options.length)await field.selectOption(options[0],{timeout:1500});fieldResults.push({...meta,test:options.length?"selected_safe_option":"no_selectable_option"});}
+      else if(meta.type==="checkbox"||meta.type==="radio"){await field.check({timeout:1500}).catch(()=>{});fieldResults.push({...meta,test:"checked_synthetic_state"});}
+      else{const name=meta.name.toLowerCase(),base=/email/.test(meta.type+name)?"smoke-test@example.invalid":/url|website/.test(meta.type+name)?"https://example.invalid":/tel|phone|mobile/.test(meta.type+name)?"2025550100":/address/.test(name)?"123 Example Street":/city/.test(name)?"Accra":/zip|postal/.test(name)?"00000":/subject/.test(name)?"Smoke Test inquiry":/message|comment|description/.test(name)?"Testing website form validation.":/name/.test(name)?"Alex Example":meta.type==="number"?(meta.min||"1"):meta.type==="date"?(meta.min||"2026-01-15"):"Smoke Test";let value=base;if(meta.maxlength>0&&value.length>meta.maxlength)value=value.slice(0,meta.maxlength);if(meta.minlength>value.length)value=value.padEnd(Math.min(meta.minlength,120),"x");await field.fill(value,{timeout:1500});fieldResults.push({...meta,test:"filled_synthetic_value",synthetic_value:value});}
+     }catch(e){fieldResults.push({...meta,test:"fill_failed",error:String(e).slice(0,150)})}
+    }
+    const validity=await form.evaluate(f=>({valid:f.checkValidity(),invalid:[...f.elements].filter(e=>e.willValidate&&!e.checkValidity()).map(e=>e.name||e.id||e.tagName.toLowerCase()).slice(0,30),method:(f.method||"get").toUpperCase(),submit_controls:f.querySelectorAll('button[type=submit],input[type=submit],button:not([type])').length,action:f.action||location.href})).catch(()=>({valid:null,invalid:[],method:"unknown",submit_controls:0,action:""}));
+    let submitTest=validity.submit_controls?"submit control present; deliberately not activated":"no submit control",submitEventCount=0,requestBlocked=false;
+    forms.push({screen:screen.url,index:fi,fields:fieldResults,valid_before_safe_fill:validityBefore.valid,invalid_fields_before:validityBefore.invalid,valid_after_safe_fill:validity.valid,invalid_fields_after:validity.invalid,method:validity.method,action:validity.action,submit_controls:validity.submit_controls,submit_test:submitTest,submit_activated:false,submit_events:submitEventCount,request_blocked:requestBlocked,submission:"No form data was sent; submit was never activated"});
+    emit("forms","Checked safe form fields and validation without sending form data",{screen:screen.title,form:fi,fields:fieldResults.length,validBefore:validityBefore.valid,validAfter:validity.valid,submitTest,submitEvents:submitEventCount,requestBlocked});
+   }
+   await closeOpenedDialog(screen);
+  }
 
-function ipv4Number(ip) {
-  return ip.split(".").reduce((n, part) => ((n << 8) | Number(part)) >>> 0, 0) >>> 0;
-}
-function inV4(ip, base, bits) {
-  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
-  return (ipv4Number(ip) & mask) === (ipv4Number(base) & mask);
-}
-function isPublicAddress(ip) {
-  const version = net.isIP(ip);
-  if (version === 4) {
-    const blocked = [
-      ["0.0.0.0",8],["10.0.0.0",8],["100.64.0.0",10],["127.0.0.0",8],
-      ["169.254.0.0",16],["172.16.0.0",12],["192.0.0.0",24],["192.0.2.0",24],
-      ["192.168.0.0",16],["198.18.0.0",15],["198.51.100.0",24],
-      ["203.0.113.0",24],["224.0.0.0",4],["240.0.0.0",4]
-    ];
-    return !blocked.some(([base,bits]) => inV4(ip,base,bits));
+  await exerciseSafeControls({url:finalUrl,title});
+  await fillSafeForms({url:finalUrl,title});
+  const scrollCoverage=[];
+  for(const vp of [{width:1440,height:900},{width:390,height:844}]){
+   await page.setViewportSize(vp);await sleep(150);
+   const total=await page.evaluate(()=>document.documentElement.scrollHeight);
+   const positions=[0,Math.max(0,Math.floor((total-vp.height)/2)),Math.max(0,total-vp.height)];
+   for(let j=0;j<positions.length;j++){const y=positions[j];await page.evaluate(y=>window.scrollTo(0,y),y);await sleep(120);scrollCoverage.push({viewport:vp.width+"x"+vp.height,scrollY:y,documentHeight:total})}
   }
-  if (version === 6) {
-    const value = ip.toLowerCase();
-    if (value.startsWith("::ffff:")) {
-      const mapped = value.slice(7);
-      if (net.isIP(mapped) === 4) return isPublicAddress(mapped);
-    }
-    return !(value === "::" || value === "::1" || value.startsWith("fc") || value.startsWith("fd") || value.startsWith("fe8") || value.startsWith("fe9") || value.startsWith("fea") || value.startsWith("feb") || value.startsWith("ff"));
+  await page.setViewportSize({width:1440,height:900});await page.evaluate(()=>window.scrollTo(0,0));await sleep(200);
+  const inventory=await page.evaluate(()=>({text:(document.body.innerText||"").slice(0,15000),headings:[...document.querySelectorAll("h1,h2,h3")].slice(0,80).map(x=>({tag:x.tagName,text:(x.innerText||"").trim().slice(0,180)})),controls:[...document.querySelectorAll("a,button,input,select,textarea,[role=button],[role=link],[role=tab],summary")].slice(0,500).map((x,i)=>({index:i,tag:x.tagName.toLowerCase(),role:x.getAttribute("role")||"",label:(x.getAttribute("aria-label")||x.innerText||x.getAttribute("placeholder")||x.getAttribute("name")||x.getAttribute("title")||"").trim().slice(0,140),type:x.getAttribute("type")||"",disabled:!!x.disabled,visible:!!(x.offsetWidth||x.offsetHeight||x.getClientRects().length),href:x.getAttribute("href")||""}))}));
+  const screenMap=[{url:finalUrl,title,depth:0,status:response?response.status():null,headings:inventory.headings}];
+  const seenScreens=new Set([new URL(finalUrl).href]);
+  const candidateLinks=await page.locator("a[href]").evaluateAll(nodes=>nodes.filter(a=>a.offsetWidth||a.offsetHeight||a.getClientRects().length).map(a=>({href:a.href,label:(a.innerText||a.getAttribute("aria-label")||"").trim().slice(0,100)})));
+  const screenQueue=[];
+  function queueLinks(links,depth){for(const link of links){try{const u=new URL(link.href);if(u.origin!==baseOrigin||!/^https?:$/.test(u.protocol)||/logout|signout|checkout|purchase|delete|remove|unsubscribe/i.test(u.pathname))continue;u.hash="";for(const key of [...u.searchParams.keys()])if(/^(utm_|fbclid$|gclid$|ref$)/i.test(key))u.searchParams.delete(key);const key=u.href;if(!seenScreens.has(key)){seenScreens.add(key);screenQueue.push({url:key,label:link.label,depth})}}catch(_){}}}
+  queueLinks(candidateLinks,1);
+  const maxScreens=Math.max(1,Math.min(Number(input.max_screens)||20,40));
+  for(let queueIndex=0;queueIndex<screenQueue.length&&screenMap.length<maxScreens;queueIndex++){
+   const item=screenQueue[queueIndex];
+   try{emit("screen","Opening linked screen: "+(item.label||new URL(item.url).pathname));const res=await page.goto(item.url,{waitUntil:"domcontentloaded",timeout:18000});await page.waitForLoadState("networkidle",{timeout:2500}).catch(()=>{});await sleep(300);const data=await page.evaluate(()=>({title:document.title,headings:[...document.querySelectorAll("h1,h2,h3")].slice(0,40).map(x=>({tag:x.tagName,text:(x.innerText||"").trim().slice(0,180)}))}));const screenUrl=page.url(),screenTitle=data.title||item.label||screenUrl;screenMap.push({url:screenUrl,title:data.title,depth:item.depth,status:res?res.status():null,label:item.label,headings:data.headings});capturedPages.push({url:screenUrl,title:screenTitle,html:await page.content()});emit("screen","Visited "+screenTitle,{status:res?res.status():null});await page.setViewportSize({width:1440,height:900});await page.evaluate(()=>window.scrollTo(0,0));await shot("screen-"+safeLabel(screenTitle));await checkResponsive({url:screenUrl,title:screenTitle});await snipImages({url:screenUrl,title:screenTitle});await exerciseSafeControls({url:screenUrl,title:screenTitle});await fillSafeForms({url:screenUrl,title:screenTitle});const discovered=await page.locator("a[href]").evaluateAll(nodes=>nodes.filter(a=>a.offsetWidth||a.offsetHeight||a.getClientRects().length).map(a=>({href:a.href,label:(a.innerText||a.getAttribute("aria-label")||"").trim().slice(0,100)})));queueLinks(discovered,item.depth+1);if(res&&res.status()>=400){await shot("screen-error-"+String(screenMap.length-1).padStart(2,"0"));findings.push({severity:res.status()>=500?"high":"medium",title:"Screen returned HTTP "+res.status(),url:screenUrl,steps:["Open "+finalUrl,"Follow the "+(item.label||"same-origin")+" link"],expected:"The linked screen loads successfully.",actual:"The screen returned HTTP "+res.status()+"."})}}
+   catch(e){const actual=String(e).slice(0,250);screenMap.push({url:item.url,label:item.label,status:null,error:actual});findings.push({severity:"medium",title:"Could not open linked screen",url:item.url,steps:["Open "+finalUrl,"Follow the "+(item.label||"same-origin")+" link"],expected:"The same-origin screen should load.",actual})}
   }
-  return false;
-}
-async function safeUrl(raw) {
-  const u = new URL(raw);
-  if (!["http:","https:"].includes(u.protocol)) return false;
-  const host = u.hostname.replace(/^\[|\]$/g,"");
-  if (process.env.SMOKE_TEST_ALLOW_LOCALHOST === "1" && ["localhost","127.0.0.1","::1"].includes(host)) return true;
-  let addresses;
-  if (net.isIP(host)) addresses = [host];
-  else addresses = (await dns.lookup(host,{all:true,verbatim:true})).map(x=>x.address);
-  return addresses.length > 0 && addresses.every(isPublicAddress);
-}
-async function main() {
-  const input = JSON.parse(process.argv[2]);
-  const target = input.target;
-  if (!(await safeUrl(target))) throw new Error("Target resolved to a private or unsupported network address.");
-  const browserPath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
-  const launch = { headless: true };
-  if (browserPath && fs.existsSync(browserPath)) {
-    launch.executablePath = browserPath;
-  } else if (!fs.existsSync(chromium.executablePath())) {
-    const cache = path.join(os.homedir(), ".cache", "ms-playwright");
-    const candidates = [];
-    if (fs.existsSync(cache)) {
-      for (const dir of fs.readdirSync(cache).filter(x => x.startsWith("chromium-"))) {
-        for (const rel of ["chrome-linux64/chrome","chrome-linux/chrome","chrome-win/chrome.exe"]) {
-          const candidate = path.join(cache,dir,rel);
-          if (fs.existsSync(candidate)) candidates.push({candidate,mtime:fs.statSync(candidate).mtimeMs});
-        }
-      }
-    }
-    candidates.sort((a,b)=>b.mtime-a.mtime);
-    if (candidates.length) launch.executablePath = candidates[0].candidate;
+  await page.goto(finalUrl,{waitUntil:"domcontentloaded",timeout:15000}).catch(()=>{});await sleep(180);await Promise.allSettled(codeTasks);const deliveredHtml=(await page.content()).slice(0,35000);
+  let localCopy=null;
+  if(captureDir){
+   emit("capture","Building a local copy from publicly delivered pages and assets",{pages:capturedPages.length,assets:assetManifest.length});
+   const assetMap=new Map(),pageMap=new Map();assetManifest.forEach(a=>{assetMap.set(a.url,a.local_path);try{const u=new URL(a.url);assetMap.set(u.origin+u.pathname,a.local_path)}catch(_){}});
+   capturedPages.forEach((p,i)=>pageMap.set(new URL(p.url).origin+new URL(p.url).pathname+new URL(p.url).search,i===0?"index.html":"screens/screen-"+String(i).padStart(2,"0")+".html"));
+   function localRef(raw,base,fromFile){if(!raw||/^(data:|blob:|javascript:|mailto:|tel:|#)/i.test(raw))return raw;try{const u=new URL(raw,base),key=u.origin+u.pathname+u.search,withoutQuery=u.origin+u.pathname;let to=pageMap.get(key)||pageMap.get(withoutQuery)||assetMap.get(key)||assetMap.get(withoutQuery);if(!to)return raw;return path.posix.relative(path.posix.dirname(fromFile),to)||path.posix.basename(to)}catch(_){return raw}}
+   function rewriteHtml(html,sourceUrl,localFile){html=html.replace(/<base\b[^>]*>/gi,"");return html.replace(/\b(src|href|poster|action)=(['"])(.*?)\2/gi,(all,attr,q,value)=>attr+"="+q+localRef(value,sourceUrl,localFile)+q).replace(/\bsrcset=(['"])(.*?)\1/gi,(all,q,value)=>"srcset="+q+value.split(",").map(x=>{const bits=x.trim().split(/\s+/);bits[0]=localRef(bits[0],sourceUrl,localFile);return bits.join(" ")}).join(", ")+q)}
+   for(let i=0;i<capturedPages.length;i++){const p=capturedPages[i],localFile=pageMap.get(new URL(p.url).origin+new URL(p.url).pathname+new URL(p.url).search),file=path.join(captureDir,localFile);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,rewriteHtml(p.html,p.url,localFile),"utf8")}
+   for(const state of uiStates){const localFile="states/ui-state-"+state.key+".html",file=path.join(captureDir,localFile);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,rewriteHtml(state.html,state.url,localFile),"utf8");state.local_path=localFile}
+   for(const a of assetManifest){if(!a.content_type.toLowerCase().includes("css"))continue;const file=path.join(captureDir,a.local_path);try{let css=fs.readFileSync(file,"utf8");css=css.replace(/url\(([^)]*)\)/gi,(all,raw)=>{const value=raw.trim().replace(/^['"]|['"]$/g,"");const local=localRef(value,a.url,a.local_path);return local===value?all:"url(\""+local+"\")"});fs.writeFileSync(file,css,"utf8")}catch(_){}}
+   localCopy={path:captureDir,pages:capturedPages.length,ui_states:uiStates.length,assets:assetManifest.length,asset_bytes:captureBytes,truncated:captureTruncated,files:["index.html",...capturedPages.slice(1).map((_,i)=>"screens/screen-"+String(i+1).padStart(2,"0")+".html"),...uiStates.map(x=>x.local_path),...assetManifest.map(a=>a.local_path)]};
   }
-  const browser = await chromium.launch(launch);
-  try {
-    const context = await browser.newContext({viewport:{width:1440,height:900},serviceWorkers:"block",acceptDownloads:false});
-    const page = await context.newPage();
-    await page.route("**/*", async route => {
-      const requestUrl = route.request().url();
-      if (requestUrl.startsWith("data:") || requestUrl.startsWith("blob:") || requestUrl.startsWith("about:")) return route.continue();
-      if (!requestUrl.startsWith("http://") && !requestUrl.startsWith("https://")) return route.abort("blockedbyclient");
-      try { if (!(await safeUrl(requestUrl))) return route.abort("blockedbyclient"); }
-      catch (_) { return route.abort("blockedbyclient"); }
-      return route.continue();
-    });
-    const consoleErrors = [], pageErrors = [], failedRequests = [];
-    page.on("console", msg => { if (msg.type()==="error") consoleErrors.push(msg.text().slice(0,500)); });
-    page.on("pageerror", error => pageErrors.push(String(error).slice(0,500)));
-    page.on("requestfailed", req => failedRequests.push((req.method()+" "+req.url()+" — "+(req.failure()?.errorText||"failed")).slice(0,500)));
-    const response = await page.goto(target,{waitUntil:"domcontentloaded",timeout:30000});
-    await page.waitForTimeout(1000);
-    const title = await page.title();
-    const finalUrl = page.url();
-    const intelligence = await page.locator("body").evaluate(el => ({
-      text:(el.innerText||"").slice(0,12000),
-      headings:[...document.querySelectorAll("h1,h2,h3")].slice(0,60).map(x=>({tag:x.tagName,text:(x.innerText||"").trim().slice(0,180)})),
-      controls:[...document.querySelectorAll("a,button,input,select,textarea,[role]")].slice(0,180).map(x=>({
-        tag:x.tagName.toLowerCase(),role:x.getAttribute("role")||"",
-        label:(x.getAttribute("aria-label")||x.innerText||x.getAttribute("placeholder")||x.getAttribute("name")||"").trim().slice(0,140),
-        type:x.getAttribute("type")||"",disabled:!!x.disabled,
-        visible:!!(x.offsetWidth||x.offsetHeight||x.getClientRects().length)
-      }))
-    }));
-    const findings=[];
-    if(response && response.status()>=400) findings.push({severity:response.status()>=500?"high":"medium",title:"HTTP response error",actual:"Target returned HTTP "+response.status(),expected:"Successful HTTP response"});
-    if(!title.trim()) findings.push({severity:"low",title:"Missing document title",actual:"The page title is empty.",expected:"A descriptive document title"});
-    if(pageErrors.length) findings.push({severity:"high",title:"Uncaught browser exceptions",actual:pageErrors.length+" page error(s) detected.",evidence:pageErrors.slice(0,10)});
-    if(consoleErrors.length) findings.push({severity:"medium",title:"Browser console errors",actual:consoleErrors.length+" console error(s) detected.",evidence:consoleErrors.slice(0,15)});
-    if(failedRequests.length) findings.push({severity:"medium",title:"Failed network requests",actual:failedRequests.length+" request(s) failed.",evidence:failedRequests.slice(0,15)});
-    if(!intelligence.headings.length) findings.push({severity:"low",title:"No semantic headings detected",actual:"No h1, h2, or h3 elements were found.",expected:"Use a meaningful heading structure"});
-    if(!intelligence.controls.length) findings.push({severity:"low",title:"No interactive controls detected",actual:"No links, buttons, form controls, or ARIA-role elements were found."});
-    const evidenceDir=input.evidence_dir;
-    fs.mkdirSync(evidenceDir,{recursive:true});
-    const screenshot=path.join(evidenceDir,"initial-viewport.png");
-    let screenshotPath=null;
-    try { await page.screenshot({path:screenshot,fullPage:false}); screenshotPath=screenshot; } catch (_) {}
-    const report={
-      target,final_url:finalUrl,http_status:response?response.status():null,page_title:title,
-      captured_at:new Date().toISOString(),viewport:{width:1440,height:900},
-      page_intelligence:intelligence,findings,
-      browser_errors:{console:consoleErrors.slice(0,30),uncaught:pageErrors.slice(0,20),failed_requests:failedRequests.slice(0,30)},
-      coverage:["Initial navigation","Document title","Semantic headings","Interactive element inventory","Console errors","Uncaught page exceptions","Failed network requests"],
-      limitations:["This is an initial automated pass, not exhaustive functional or visual coverage.","Authentication flows and destructive actions were not exercised."],
-      screenshot:screenshotPath
-    };
-    process.stdout.write(JSON.stringify(report));
-  } finally { await browser.close(); }
+  if(response&&response.status()>=400)findings.push({severity:response.status()>=500?"high":"medium",title:"HTTP response error",actual:"Target returned HTTP "+response.status(),expected:"Successful HTTP response"});
+  if(!title.trim())findings.push({severity:"low",title:"Missing document title",actual:"The page title is empty.",expected:"A descriptive document title"});
+  if(pageErrors.length)findings.push({severity:"high",title:"Uncaught browser exceptions",url:finalUrl,steps:["Open "+finalUrl,"Wait for the page scripts to run"],expected:"The page runs without uncaught browser exceptions.",actual:pageErrors.length+" page error(s).",evidence:pageErrors.slice(0,15)});
+  if(consoleErrors.length)findings.push({severity:"medium",title:"Browser console errors",url:finalUrl,steps:["Open "+finalUrl,"Inspect the browser console"],expected:"The page runs without browser console errors.",actual:consoleErrors.length+" console error(s).",evidence:consoleErrors.slice(0,20)});
+  if(failedRequests.length)findings.push({severity:"medium",title:"Failed network requests",url:finalUrl,steps:["Open "+finalUrl,"Wait for page resources to load"],expected:"Required page requests complete successfully.",actual:failedRequests.length+" request(s) failed.",evidence:failedRequests.slice(0,20)});
+  // Safe controls on the entry screen and each discovered screen were clicked once and checked for visible state changes; only a timed-out click that still hit its target received one retry.
+  // Forms on every visited screen were filled with synthetic values and never submitted.
+  await page.setViewportSize({width:1440,height:900});await page.evaluate(()=>window.scrollTo(0,0));emit("complete","Playwright checks finished",{screens:screenMap.length,interactions:actions.length,findings:findings.length});
+  const responsivePassed=responsive.reduce((n,x)=>n+Number(!x.confirmed.overflow)+Number(x.confirmed.controls_fit),0),responsiveTotal=responsive.length*2,responsiveScore=responsiveTotal?Math.round(100*responsivePassed/responsiveTotal):null;
+  const report={target,final_url:page.url(),http_status:response?response.status():null,page_title:title,captured_at:new Date().toISOString(),mode,visible_browser:mode==="visual",protocol_check:protocolCheck,responsive_score:{score:responsiveScore,passed_checks:responsivePassed,total_checks:responsiveTotal,checks_per_viewport:["No document horizontal overflow","Visible interactive controls stay within viewport"],method:"Percentage of two repeat-confirmed layout checks at each tested width for each visited page and confirmed dialog state. This is a layout score, not an overall quality score."},responsive,scroll_coverage:scrollCoverage,screen_map:{discovered:screenQueue.length+1,visited:screenMap.length,limit:maxScreens,screens:screenMap},page_intelligence:inventory,source_inspection:{scope:"Publicly delivered page markup plus captured public scripts, styles, images and fonts. Private server-side source is not available from a URL.",html_excerpt:deliveredHtml,resources:codeResources,assets:assetManifest.map(({url,local_path,kind,bytes,content_type})=>({url,local_path,kind,bytes,content_type})),truncated:captureTruncated,local_copy:localCopy,image_crops:imageSnips},interactions:{attempted:actions.length,successful:actions.filter(x=>x.action==="clicked"||x.action==="filled"||x.action==="checked"||x.action==="select").length,actions:actions.slice(0,300)},forms,screenshots,findings,browser_errors:{console:consoleErrors.slice(0,30),uncaught:pageErrors.slice(0,20),failed_requests:failedRequests.slice(0,30)},ui_states:uiStates.map(({html,...state})=>state),blocked_mutations:blockedMutations.slice(0,50),dialogs,coverage:["Visible Chromium navigation","Public HTML, JavaScript, CSS, images and fonts copied into a local static site folder within asset caps","Repeat-confirmed overflow and visible-control fit checks across seven widths for each visited screen","Bounded same-origin screen discovery","Up to 60 visible safe controls exercised on every visited screen; an unresponsive timed-out click gets at most one verified retry, and opened dialogs are tested then closed before the next control","One evidence crop per unique visible image URL, capped at 16; rendered bounds and CSS crop/rounded corners are preserved","Synthetic form-field entry and before/after native validation; submit buttons are recorded but never activated; an opened dialog form is checked and closed before testing the next page control","Form submission and non-read-only network methods are blocked","JavaScript dialogs are recorded and dismissed without confirming","Console errors, uncaught exceptions and failed requests"],limitations:["The score measures overflow and visible control fit only; it is not a complete visual-design score.","The screen crawl follows up to "+maxScreens+" discovered same-origin screens; screens requiring authentication, unusual interactions, or beyond the crawl limit may not be discovered.","Only public delivered source is copied. Private server-side code and API behavior are unavailable from a URL.","The local snapshot includes up to 250 unique public script, stylesheet, image, and font resources and 25 MB; larger sites are marked truncated.","Controls with potentially destructive, financial, authentication or external effects are skipped.","Form submit controls are never activated. Non-GET/HEAD/OPTIONS network requests are blocked as an additional safeguard. This can limit sites that use POST for read-only GraphQL/API queries."]};
+  process.stdout.write(JSON.stringify(report));
+ }finally{await browser.close()}
 }
-main().catch(error=>{console.error(error.stack||String(error));process.exit(1);});
+main().catch(e=>{console.error(e.stack||String(e));process.exit(1)});
