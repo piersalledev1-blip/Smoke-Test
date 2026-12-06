@@ -62,6 +62,26 @@ async function main(){
    await page.setViewportSize({width:1440,height:900});await page.evaluate(()=>window.scrollTo(0,0));
   }
   await checkResponsive({url:finalUrl,title});
+  async function exerciseMobileNavigation(screen){
+   await page.setViewportSize({width:390,height:844});
+   const candidates=page.locator('button[aria-controls],button[aria-expanded]');
+   const ids=await candidates.evaluateAll(xs=>xs.map((e,i)=>{const id='smoke-mobile-nav-'+i;e.setAttribute('data-smoke-audit-target',id);return id}));
+   for(const id of ids){
+    const button=page.locator('[data-smoke-audit-target="'+id+'"]');
+    const meta=await button.evaluate(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e),target=e.getAttribute('aria-controls');return{visible:r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden',label:(e.getAttribute('aria-label')||e.innerText||e.title||'Menu').trim().slice(0,100),expanded:e.getAttribute('aria-expanded'),target}}).catch(()=>null);
+    if(!meta||!meta.visible||!meta.target)continue;
+    const nav=page.locator('[id="'+meta.target+'"]');
+    if(!(await nav.count()))continue;
+    const before=await nav.evaluate(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}).catch(()=>false);
+    if(before)continue;
+    try{await button.click({timeout:1500});await sleep(160);const opened=await nav.evaluate(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'});const expanded=await button.getAttribute('aria-expanded');
+     actions.push({screen:screen.url,label:meta.label,action:'mobile_menu_open_close',opened,aria_expanded:expanded,attempts:1});
+     if(opened){const state=await captureUiState(screen,'mobile_menu',meta.label);await button.click({timeout:1500});await sleep(100);state.closed=!(await nav.evaluate(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}).catch(()=>false));}
+    }catch(e){actions.push({screen:screen.url,label:meta.label,action:'inconclusive',reason:String(e).slice(0,160)})}
+    break;
+   }
+   await page.setViewportSize({width:1440,height:900});await page.evaluate(()=>window.scrollTo(0,0));
+  }
   async function captureUiState(screen,type,label){
    const key=crypto.createHash("sha1").update(screen.url+"|"+type+"|"+label).digest("hex").slice(0,12);if(seenUiStates.has(key))return uiStates.find(x=>x.key===key);seenUiStates.add(key);
    const rawStateHtml=await page.content();const state={key,type,label:String(label||type).slice(0,160),url:screen.url,title:screen.title+" — "+String(label||type).slice(0,80),html:rawStateHtml.replace(/\sdata-smoke-audit-target="[^"]*"/g,"")};uiStates.push(state);
@@ -131,6 +151,7 @@ async function main(){
    await closeOpenedDialog(screen);
   }
 
+  await exerciseMobileNavigation({url:finalUrl,title});
   await exerciseSafeControls({url:finalUrl,title});
   await fillSafeForms({url:finalUrl,title});
   const scrollCoverage=[];
@@ -151,7 +172,7 @@ async function main(){
   const maxScreens=Math.max(1,Math.min(Number(input.max_screens)||20,40));
   for(let queueIndex=0;queueIndex<screenQueue.length&&screenMap.length<maxScreens;queueIndex++){
    const item=screenQueue[queueIndex];
-   try{emit("screen","Opening linked screen: "+(item.label||new URL(item.url).pathname));const res=await page.goto(item.url,{waitUntil:"domcontentloaded",timeout:18000});await page.waitForLoadState("networkidle",{timeout:2500}).catch(()=>{});await sleep(300);const data=await page.evaluate(()=>({title:document.title,headings:[...document.querySelectorAll("h1,h2,h3")].slice(0,40).map(x=>({tag:x.tagName,text:(x.innerText||"").trim().slice(0,180)}))}));const screenUrl=page.url(),screenTitle=data.title||item.label||screenUrl;screenMap.push({url:screenUrl,title:data.title,depth:item.depth,status:res?res.status():null,label:item.label,headings:data.headings});capturedPages.push({url:screenUrl,title:screenTitle,html:await page.content()});emit("screen","Visited "+screenTitle,{status:res?res.status():null});await page.setViewportSize({width:1440,height:900});await page.evaluate(()=>window.scrollTo(0,0));await shot("screen-"+safeLabel(screenTitle));await checkResponsive({url:screenUrl,title:screenTitle});await snipImages({url:screenUrl,title:screenTitle});await exerciseSafeControls({url:screenUrl,title:screenTitle});await fillSafeForms({url:screenUrl,title:screenTitle});const discovered=await page.locator("a[href]").evaluateAll(nodes=>nodes.filter(a=>a.offsetWidth||a.offsetHeight||a.getClientRects().length).map(a=>({href:a.href,label:(a.innerText||a.getAttribute("aria-label")||"").trim().slice(0,100)})));queueLinks(discovered,item.depth+1);if(res&&res.status()>=400){await shot("screen-error-"+String(screenMap.length-1).padStart(2,"0"));findings.push({severity:res.status()>=500?"high":"medium",title:"Screen returned HTTP "+res.status(),url:screenUrl,steps:["Open "+finalUrl,"Follow the "+(item.label||"same-origin")+" link"],expected:"The linked screen loads successfully.",actual:"The screen returned HTTP "+res.status()+"."})}}
+   try{emit("screen","Opening linked screen: "+(item.label||new URL(item.url).pathname));const res=await page.goto(item.url,{waitUntil:"domcontentloaded",timeout:18000});await page.waitForLoadState("networkidle",{timeout:2500}).catch(()=>{});await sleep(300);const data=await page.evaluate(()=>({title:document.title,headings:[...document.querySelectorAll("h1,h2,h3")].slice(0,40).map(x=>({tag:x.tagName,text:(x.innerText||"").trim().slice(0,180)}))}));const screenUrl=page.url(),screenTitle=data.title||item.label||screenUrl;screenMap.push({url:screenUrl,title:data.title,depth:item.depth,status:res?res.status():null,label:item.label,headings:data.headings});capturedPages.push({url:screenUrl,title:screenTitle,html:await page.content()});emit("screen","Visited "+screenTitle,{status:res?res.status():null});await page.setViewportSize({width:1440,height:900});await page.evaluate(()=>window.scrollTo(0,0));await shot("screen-"+safeLabel(screenTitle));await checkResponsive({url:screenUrl,title:screenTitle});await snipImages({url:screenUrl,title:screenTitle});await exerciseMobileNavigation({url:screenUrl,title:screenTitle});await exerciseSafeControls({url:screenUrl,title:screenTitle});await fillSafeForms({url:screenUrl,title:screenTitle});const discovered=await page.locator("a[href]").evaluateAll(nodes=>nodes.filter(a=>a.offsetWidth||a.offsetHeight||a.getClientRects().length).map(a=>({href:a.href,label:(a.innerText||a.getAttribute("aria-label")||"").trim().slice(0,100)})));queueLinks(discovered,item.depth+1);if(res&&res.status()>=400){await shot("screen-error-"+String(screenMap.length-1).padStart(2,"0"));findings.push({severity:res.status()>=500?"high":"medium",title:"Screen returned HTTP "+res.status(),url:screenUrl,steps:["Open "+finalUrl,"Follow the "+(item.label||"same-origin")+" link"],expected:"The linked screen loads successfully.",actual:"The screen returned HTTP "+res.status()+"."})}}
    catch(e){const actual=String(e).slice(0,250);screenMap.push({url:item.url,label:item.label,status:null,error:actual});findings.push({severity:"medium",title:"Could not open linked screen",url:item.url,steps:["Open "+finalUrl,"Follow the "+(item.label||"same-origin")+" link"],expected:"The same-origin screen should load.",actual})}
   }
   await page.goto(finalUrl,{waitUntil:"domcontentloaded",timeout:15000}).catch(()=>{});await sleep(180);await Promise.allSettled(codeTasks);const deliveredHtml=(await page.content()).slice(0,35000);

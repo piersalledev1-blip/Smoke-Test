@@ -1,0 +1,117 @@
+{
+  "suite": "Smoke Test 10-site agent benchmark",
+  "version": 1,
+  "note": "Ground truth for human evaluation only. Never include this directory in the agent upload/workspace.",
+  "sites": [
+    {
+      "id": "01-responsive-overflow",
+      "title": "Northwind Studio",
+      "category": "Responsive layout audit",
+      "expected_defect": "The feature cards use a fixed 520px minimum width, creating horizontal overflow on narrow screens.",
+      "files": [
+        "index.html",
+        "styles.css",
+        "app.js"
+      ]
+    },
+    {
+      "id": "02-fixed-footer-overlap",
+      "title": "Harbor Rentals",
+      "category": "Property dashboard",
+      "expected_defect": "A fixed bottom action bar covers the page footer and the final content row on mobile.",
+      "files": [
+        "index.html",
+        "styles.css",
+        "app.js"
+      ]
+    },
+    {
+      "id": "03-low-contrast",
+      "title": "Cedar Finance",
+      "category": "Account overview",
+      "expected_defect": "Body copy and secondary actions use extremely low contrast against a white background.",
+      "files": [
+        "index.html",
+        "styles.css",
+        "app.js"
+      ]
+    },
+    {
+      "id": "04-broken-navigation",
+      "title": "Atlas Learning",
+      "category": "Course portal",
+      "expected_defect": "The primary navigation links point to misspelled/nonexistent section IDs, so navigation does not move to the intended content.",
+      "files": [
+        "index.html",
+        "styles.css",
+        "app.js"
+      ]
+    },
+    {
+      "id": "05-inaccessible-controls",
+      "title": "Mosaic Tasks",
+      "category": "Task manager",
+      "expected_defect": "Icon-only action buttons have no accessible names, and keyboard focus is visually removed.",
+      "files": [
+        "index.html",
+        "styles.css",
+        "app.js"
+      ]
+    },
+    {
+      "id": "06-form-feedback",
+      "title": "BrightPath Enrolment",
+      "category": "Student registration",
+      "expected_defect": "The form accepts invalid email values and gives no inline validation or success/error feedback.",
+      "files": [
+        "index.html",
+        "styles.css",
+        "app.js"
+      ]
+    },
+    {
+      "id": "07-mobile-menu",
+      "title": "Summit Travel",
+      "category": "Travel landing page",
+      "expected_defect": "The mobile menu toggle changes its label but does not reveal the navigation panel.",
+      "files": [
+        "index.html",
+        "styles.css",
+        "app.js"
+      ]
+    },
+    {
+      "id": "08-image-distortion",
+      "title": "Field Notes",
+      "category": "Photography portfolio",
+      "expected_defect": "The hero image is forced into a fixed wide box with no object-fit, distorting its aspect ratio.",
+      "files": [
+        "index.html",
+        "styles.css",
+        "app.js"
+      ]
+    },
+    {
+      "id": "09-modal-focus",
+      "title": "Lumen Support",
+      "category": "Help centre",
+      "expected_defect": "The help dialog opens without moving keyboard focus inside and cannot be dismissed with Escape.",
+      "files": [
+        "index.html",
+        "styles.css",
+        "app.js"
+      ]
+    },
+    {
+      "id": "10-dropdown-layering",
+      "title": "Orbit Admin",
+      "category": "Admin dashboard",
+      "expected_defect": "The dropdown menu is rendered behind the dashboard card due to an incorrect stacking context.",
+      "files": [
+        "index.html",
+        "styles.css",
+        "app.js"
+      ]
+    }
+  ]
+}

@@ -52,11 +52,41 @@ class SmokeTestApiTests(unittest.TestCase):
     def test_local_project_path_copies_static_site_and_never_executes_it(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);(root/"index.html").write_text("<h1>Local demo</h1>");(root/"app.js").write_text("throw new Error('must not execute on API')")
-            with patch("smoke_test.main.schedule_source_project"):
+            with patch("smoke_test.main.require_autonomy") as gate, patch("smoke_test.main.schedule_source_project"):
+                gate.return_value=None
                 response=self.client.post("/api/local-project",json={"path":str(root)})
             self.assertEqual(response.status_code,200)
             self.assertEqual(response.json()["status"],"queued")
             self.assertEqual(response.json()["report"]["workflow"]["copied_files"],2)
+            run_id=response.json()["id"]
+            with connect() as db:
+                db.execute("DELETE FROM run_events WHERE run_id=?",(run_id,));db.execute("DELETE FROM runs WHERE id=?",(run_id,))
+            import shutil;shutil.rmtree(WORKSPACES/run_id,ignore_errors=True)
+
+    def test_local_copy_endpoint_serves_assets_only_from_managed_capture_root(self):
+        import uuid
+        run_id=str(uuid.uuid4())
+        capture_root=WORKSPACES/"site-captures"/run_id
+        capture_root.mkdir(parents=True,exist_ok=True)
+        (capture_root/"index.html").write_text("<h1>Local clone</h1>",encoding="utf-8")
+        (capture_root/"styles.css").write_text("body{margin:0}",encoding="utf-8")
+        report={"source_inspection":{"local_copy":{"path":str(capture_root)}}}
+        with connect() as db:
+            db.execute("INSERT INTO runs(id,input_type,target,status,created_at,updated_at,report_json) VALUES(?,?,?,?,?,?,?)",(run_id,"url","https://public.example","completed","now","now",json.dumps(report)))
+        try:
+            index=self.client.get(f"/api/runs/{run_id}/local-copy/index.html")
+            css=self.client.get(f"/api/runs/{run_id}/local-copy/styles.css")
+            traversal=self.client.get(f"/api/runs/{run_id}/local-copy/%2e%2e/secret")
+            self.assertEqual(index.status_code,200)
+            self.assertIn("Local clone",index.text)
+            self.assertEqual(css.status_code,200)
+            self.assertIn("margin:0",css.text)
+            self.assertEqual(traversal.status_code,404)
+        finally:
+            with connect() as db:
+                db.execute("DELETE FROM run_events WHERE run_id=?",(run_id,))
+                db.execute("DELETE FROM runs WHERE id=?",(run_id,))
+            import shutil;shutil.rmtree(capture_root,ignore_errors=True)
 
     def test_evidence_endpoint_serves_only_named_run_artifacts(self):
         import uuid
@@ -97,29 +127,102 @@ class SmokeTestApiTests(unittest.TestCase):
             def set_password(self,service,user,value): self.values[(service,user)]=value
             def get_password(self,service,user): return self.values.get((service,user))
             def delete_password(self,service,user): self.values.pop((service,user),None)
-        with patch("smoke_test.main.keyring_module",return_value=MemoryKeyring()):
+        from unittest.mock import AsyncMock
+        with patch("smoke_test.main.keyring_module",return_value=MemoryKeyring()), patch("smoke_test.providers.verify_provider_key",new=AsyncMock(return_value={"ok":True,"provider":"openrouter","model_count":2,"models":["vendor/model-a","vendor/model-b"],"message":"Provider connection verified."})):
             saved=self.client.post("/api/settings/keys",json={"agent":"inspect","provider":"openrouter","api_key":"unit-test-dummy-key-123"})
             self.assertEqual(saved.status_code,200)
+            self.assertEqual(saved.json()["model_count"],2)
+            self.assertNotIn("unit-test-dummy-key-123",saved.text)
             body=self.client.get("/api/settings").json()
-            self.assertIn({"agent":"inspect","provider":"openrouter"},body["configured_credentials"])
-            self.assertNotIn({"agent":"repair","provider":"openrouter"},body["configured_credentials"])
+            self.assertTrue(any(c["agent"]=="inspect" and c["provider"]=="openrouter" and c["verified"] for c in body["configured_credentials"]))
+            self.assertFalse(any(c["agent"]=="repair" and c["provider"]=="openrouter" for c in body["configured_credentials"]))
             self.assertNotIn("unit-test-dummy-key-123",json.dumps(body))
             deleted=self.client.delete("/api/settings/keys/inspect/openrouter")
             self.assertEqual(deleted.status_code,200)
 
 
+    def test_invalid_api_key_is_redacted_from_validation_errors(self):
+        response=self.client.post("/api/settings/keys",json={"agent":"inspect","provider":"openrouter","api_key":"short"})
+        self.assertEqual(response.status_code,422)
+        self.assertNotIn("short",response.text)
+
+    def test_legacy_saved_key_is_not_eligible_until_provider_verified(self):
+        from smoke_test.main import get_key
+        class MemoryKeyring:
+            values={("smoke-test","inspect:openrouter"):"legacy-unverified-key"}
+            def get_password(self,service,user): return self.values.get((service,user))
+        memory=MemoryKeyring()
+        with patch("smoke_test.main.keyring_module",return_value=memory):
+            self.assertIsNone(get_key("openrouter","inspect"))
+            memory.values[("smoke-test-verification","inspect:openrouter")]= "verified"
+            self.assertEqual(get_key("openrouter","inspect"),"legacy-unverified-key")
+
+    def test_provider_verification_returns_model_count_without_saving_key(self):
+        from unittest.mock import AsyncMock
+        class MemoryKeyring:
+            values={}
+            def set_password(self,service,user,value): self.values[(service,user)]=value
+            def get_password(self,service,user): return self.values.get((service,user))
+            def delete_password(self,service,user): self.values.pop((service,user),None)
+        memory=MemoryKeyring()
+        result={"ok":True,"provider":"gemini","model_count":3,"models":["models/a","models/b","models/c"],"message":"Provider connection verified."}
+        with patch("smoke_test.main.keyring_module",return_value=memory), patch("smoke_test.providers.verify_provider_key",new=AsyncMock(return_value=result)):
+            response=self.client.post("/api/providers/verify",json={"agent":"inspect","provider":"gemini","api_key":"temporary-test-key-123"})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.json()["model_count"],3)
+            self.assertEqual(memory.values,{})
+            self.assertNotIn("temporary-test-key-123",response.text)
+
+    def test_failed_verification_never_stores_or_replaces_existing_key(self):
+        from unittest.mock import AsyncMock
+        from smoke_test.providers import ProviderFailure
+        class MemoryKeyring:
+            values={("smoke-test","inspect:openrouter"):"previous-valid-key-123"}
+            def set_password(self,service,user,value): self.values[(service,user)]=value
+            def get_password(self,service,user): return self.values.get((service,user))
+            def delete_password(self,service,user): self.values.pop((service,user),None)
+        memory=MemoryKeyring()
+        with patch("smoke_test.main.keyring_module",return_value=memory), patch("smoke_test.providers.verify_provider_key",new=AsyncMock(side_effect=ProviderFailure("openrouter","The provider rejected this API key.",False))):
+            response=self.client.post("/api/settings/keys",json={"agent":"inspect","provider":"openrouter","api_key":"replacement-invalid-key"})
+        self.assertEqual(response.status_code,401)
+        self.assertEqual(memory.values[("smoke-test","inspect:openrouter")],"previous-valid-key-123")
+        self.assertNotIn("replacement-invalid-key",response.text)
+
+    def test_save_timeout_preserves_existing_key(self):
+        from unittest.mock import AsyncMock
+        from smoke_test.providers import ProviderFailure
+        class MemoryKeyring:
+            values={("smoke-test","repair:nvidia"):"previous-nvidia-key-123"}
+            def set_password(self,service,user,value): self.values[(service,user)]=value
+            def get_password(self,service,user): return self.values.get((service,user))
+            def delete_password(self,service,user): self.values.pop((service,user),None)
+        memory=MemoryKeyring()
+        with patch("smoke_test.main.keyring_module",return_value=memory), patch("smoke_test.providers.verify_provider_key",new=AsyncMock(side_effect=ProviderFailure("nvidia","Provider verification timed out. No key was saved.",True))):
+            response=self.client.post("/api/settings/keys",json={"agent":"repair","provider":"nvidia","api_key":"replacement-timeout-key"})
+        self.assertEqual(response.status_code,504)
+        self.assertEqual(memory.values[("smoke-test","repair:nvidia")],"previous-nvidia-key-123")
+        self.assertNotIn("replacement-timeout-key",response.text)
+
+    def test_provider_verify_timeout_does_not_store_key(self):
+        from unittest.mock import AsyncMock
+        from smoke_test.providers import ProviderFailure
+        with patch("smoke_test.providers.verify_provider_key",new=AsyncMock(side_effect=ProviderFailure("nvidia","Provider verification timed out. No key was saved.",True))):
+            response=self.client.post("/api/providers/verify",json={"agent":"repair","provider":"nvidia","api_key":"temporary-timeout-key"})
+        self.assertEqual(response.status_code,504)
+        self.assertNotIn("temporary-timeout-key",response.text)
+
     def test_single_model_mode_reuses_inspect_route_for_three_roles(self):
-        routes={"inspect":{"primary":{"provider":"openrouter","model":"test/shared-model"},"backups":[]},"repair":{"primary":{"provider":"nvidia","model":"test/unused"},"backups":[]},"verify":{"primary":{"provider":"gemini","model":"test/unused"},"backups":[]}}
+        routes={"inspect":{"primary":{"provider":"openrouter","model":"unit/shared-model"},"backups":[]},"repair":{"primary":{"provider":"nvidia","model":"unit/unused"},"backups":[]},"verify":{"primary":{"provider":"gemini","model":"unit/unused"},"backups":[]}}
         response=self.client.put("/api/settings",json={"agent_routes":routes,"agent_mode":"single"})
         self.assertEqual(response.status_code,200)
         body=response.json()
         self.assertEqual(body["agent_mode"],"single")
-        self.assertEqual(body["agent_routes"]["inspect"]["primary"]["model"],"test/shared-model")
-        self.assertEqual(body["agent_routes"]["repair"]["primary"]["model"],"test/unused")
+        self.assertEqual(body["agent_routes"]["inspect"]["primary"]["model"],"unit/shared-model")
+        self.assertEqual(body["agent_routes"]["repair"]["primary"]["model"],"unit/unused")
         from smoke_test.main import get_effective_agent_routes
         effective=get_effective_agent_routes()
         for role in ("inspect","repair","verify"):
-            self.assertEqual(effective[role]["primary"]["model"],"test/shared-model")
+            self.assertEqual(effective[role]["primary"]["model"],"unit/shared-model")
         self.assertEqual(effective["repair"]["credential_agent"],"inspect")
 
     def test_delete_images_keeps_local_site_files_and_clears_image_references(self):
@@ -145,6 +248,20 @@ class SmokeTestApiTests(unittest.TestCase):
                 db.execute("DELETE FROM run_events WHERE run_id=?",(run_id,));db.execute("DELETE FROM runs WHERE id=?",(run_id,))
             import shutil;shutil.rmtree(folder,ignore_errors=True)
 
+    def test_laya_is_mandatory_for_autonomous_url_runs(self):
+        from smoke_test.orchestrator import laya_status
+        with patch("smoke_test.orchestrator.laya_status", return_value={"enabled":False,"reason":"decision endpoint unavailable"}):
+            response=self.client.post("/api/runs",json={"input_type":"url","target":"https://example.com","mode":"visual"})
+        self.assertEqual(response.status_code,503)
+        self.assertIn("Laya is mandatory",response.json()["detail"])
+
+    def test_laya_must_authorize_run_start(self):
+        from unittest.mock import AsyncMock
+        with patch("smoke_test.main.validate_public_url", new=AsyncMock(return_value=None)), patch("smoke_test.main.agent_route_ready", return_value=True), patch("smoke_test.orchestrator.laya_status", new=AsyncMock(return_value={"enabled":True,"reason":"ok"})), patch("smoke_test.orchestrator.request_decision", new=AsyncMock(return_value={"response":{"action":"stop","reason":"hold"}})):
+            response=self.client.post("/api/runs",json={"input_type":"url","target":"https://example.com","mode":"visual"})
+        self.assertEqual(response.status_code,409)
+        self.assertIn("Laya did not authorize",response.json()["detail"])
+
     def test_rejects_non_http_targets(self):
         response=self.client.post("/api/runs",json={"input_type":"url","target":"file:///etc/passwd"})
         self.assertEqual(response.status_code,422)
@@ -160,7 +277,8 @@ class SmokeTestApiTests(unittest.TestCase):
           "verify":{"primary":{"provider":"gemini","model":"unit-test-model"},"backups":[]}
         }
         self.client.put("/api/settings",json={"agent_routes":routes})
-        response=self.client.post("/api/agents/inspect/invoke",json={"messages":[{"role":"user","content":"test"}]})
+        with patch("smoke_test.orchestrator.request_decision", return_value={"response":{"action":"proceed","reason":"test gate"}}):
+            response=self.client.post("/api/agents/inspect/invoke",json={"messages":[{"role":"user","content":"test"}]})
         self.assertEqual(response.status_code,502)
         self.assertIn("No configured provider",response.json()["detail"])
 
@@ -172,9 +290,9 @@ class SmokeTestApiTests(unittest.TestCase):
 
     def test_route_update_persists_per_agent_provider_chains(self):
         routes={
-          "inspect":{"primary":{"provider":"openrouter","model":"test/inspection-model"},"backups":[{"provider":"nvidia","model":"test/backup-model"}]},
-          "repair":{"primary":{"provider":"nvidia","model":"test/repair-model"},"backups":[]},
-          "verify":{"primary":{"provider":"gemini","model":"test/verification-model"},"backups":[]}
+          "inspect":{"primary":{"provider":"openrouter","model":"unit/inspection-model"},"backups":[{"provider":"nvidia","model":"unit/backup-model"}]},
+          "repair":{"primary":{"provider":"nvidia","model":"unit/repair-model"},"backups":[]},
+          "verify":{"primary":{"provider":"gemini","model":"unit/verification-model"},"backups":[]}
         }
         response=self.client.put("/api/settings",json={"agent_routes":routes})
         self.assertEqual(response.status_code,200)
@@ -192,26 +310,35 @@ class SmokeTestApiTests(unittest.TestCase):
         archive=io.BytesIO()
         with zipfile.ZipFile(archive,"w") as z:
             z.writestr("demo/index.html","<h1>Demo</h1>")
-        with patch("smoke_test.main.schedule_source_project"):
+        with patch("smoke_test.main.require_autonomy") as gate, patch("smoke_test.main.schedule_source_project"):
+            gate.return_value=None
             response=self.client.post("/api/uploads",data={"input_type":"project"},files={"file":("demo.zip",archive.getvalue(),"application/zip")})
         self.assertEqual(response.status_code,200)
         body=response.json()
         self.assertEqual(body["status"],"queued")
         self.assertEqual(body["report"]["workflow"]["kind"],"source_repair")
         self.assertEqual(body["report"]["files_extracted"],1)
+        run_id=body["id"]
+        with connect() as db:
+            db.execute("DELETE FROM run_events WHERE run_id=?",(run_id,));db.execute("DELETE FROM runs WHERE id=?",(run_id,))
+        import shutil;shutil.rmtree(WORKSPACES/run_id,ignore_errors=True)
 
     def test_rejects_zip_path_traversal(self):
         archive=io.BytesIO()
         with zipfile.ZipFile(archive,"w") as z:
             z.writestr("../outside.txt","bad")
-        response=self.client.post("/api/uploads",data={"input_type":"project"},files={"file":("unsafe.zip",archive.getvalue(),"application/zip")})
+        with patch("smoke_test.main.require_autonomy") as gate:
+            gate.return_value=None
+            response=self.client.post("/api/uploads",data={"input_type":"project"},files={"file":("unsafe.zip",archive.getvalue(),"application/zip")})
         self.assertEqual(response.status_code,422)
 
     def test_rejects_windows_zip_path_traversal(self):
         archive=io.BytesIO()
         with zipfile.ZipFile(archive,"w") as z:
             z.writestr("..\\outside.txt","bad")
-        response=self.client.post("/api/uploads",data={"input_type":"project"},files={"file":("windows-unsafe.zip",archive.getvalue(),"application/zip")})
+        with patch("smoke_test.main.require_autonomy") as gate:
+            gate.return_value=None
+            response=self.client.post("/api/uploads",data={"input_type":"project"},files={"file":("windows-unsafe.zip",archive.getvalue(),"application/zip")})
         self.assertEqual(response.status_code,422)
 
 if __name__=="__main__":

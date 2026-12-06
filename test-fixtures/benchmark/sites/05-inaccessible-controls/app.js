@@ -1,0 +1,1 @@
+document.querySelectorAll('.icon').forEach(b=>b.addEventListener('click',()=>{document.querySelector('#status').textContent='Action selected'}));document.querySelector('#add').addEventListener('click',()=>{document.querySelector('#status').textContent='New task added'});

@@ -101,3 +101,84 @@ No provider connection, repair, Android run, or packaged desktop build is marked
 - Agent work was not claimed: Laya was offline and Inspect was not configured, so this run is Playwright evidence only. The Fetch-v1 review does not change that agent setup blocker.
 - Root filesystem remained critically low (about 820 MB free); no dependencies were installed and no prior runs, images, or project files were deleted.
 - Validation after the final safety change: Node syntax check passed. Full backend tests and frontend production build were run earlier in this pass (25 tests passed; build passed); rerun after the last worker/form behavior edits before marking the final code validation complete.
+
+## Ten-site agent benchmark fixtures — 6 December 2026
+
+- Created ten independent broken static sites in `test-fixtures/benchmark/sites/` and one ZIP package per site in `test-fixtures/benchmark/packages/`.
+- Defect classes cover responsive overflow, fixed-footer overlap, low contrast, broken navigation, inaccessible controls/focus, weak form validation/feedback, nonfunctional mobile menu, distorted imagery, modal focus/Escape handling, and dropdown stacking context.
+- Human-only expected defects are recorded in `test-fixtures/benchmark/ground-truth/manifest.json`. Never include this manifest in agent inputs.
+- The benchmark is prepared but has not been run by the agents.
+
+## Agent connectivity gate — 6 December 2026
+
+- OS keyring is available, but there are zero configured credentials for Inspect, Repair, Verify, or shared OpenRouter/NVIDIA/Gemini routes. Saved agent model IDs remain `test/...` placeholders.
+- The local `laya:latest` model exists. Ollama was started and its model inventory confirms the model is installed.
+- The user's Laya launcher and chat page document the multipart `POST /v1/systemone` interface. A minimal request to that endpoint returns HTTP 400 (`invalid character '-' in numeric literal`). The model rejects `/api/chat` because it does not support chat. Therefore Laya is not yet operational through Smoke Test; do not start agent runs or silently substitute another decision model.
+- The current Smoke Test decision adapter still targets `/api/chat`, so it is incompatible with the installed decision-only Laya model. Resolve the documented `/v1/systemone` request contract before enabling the agent benchmark.
+- No website testing was performed by ChatGPT. The benchmark remains queued for the autonomous Inspect → Laya coordination → Repair → Verify → visible retest workflow.
+
+## Secure provider settings and mandatory Laya gate — 6 December 2026
+
+### API-key settings
+
+- Confirmed the backend uses the OS keyring (`keyring` ChainerBackend with SecretService and libsecret backends). A temporary non-provider secret write/read/delete probe succeeded; the probe value was deleted immediately.
+- API-key input now uses Pydantic `SecretStr`. Length validation happens without echoing invalid input in FastAPI validation errors. Keyring write failures return a generic message and never include exception contents that might contain sensitive data.
+- Keys are stored under the local `smoke-test` keyring service, scoped by agent/provider. Settings responses expose only configured/not-configured metadata, never secret values. Secrets are not stored in SQLite, frontend storage, run reports, or sent to Laya.
+- The frontend has password-type key fields, explicit Save, per-route Test, Remove key, backup-priority removal, model ID fields, and ordered provider priorities. Keys clear from the input after a successful save.
+- Added `/api/settings/preflight`, reporting secure-store availability, Laya's live decision status, model-ID presence, credential presence, and readiness for Inspect, Repair, and Verify without returning secrets.
+- Old placeholder model IDs beginning with `test/` are now shown as blank/unconfigured, so they cannot be mistaken for usable models.
+
+### Laya enforcement
+
+- Replaced the incorrect generic Ollama `/api/chat` adapter with the documented Laya decision-only multipart interface: `POST http://127.0.0.1:11434/v1/systemone`, with `state` and `questions` fields.
+- Laya is now considered ready only after its configured model is present AND the decision endpoint returns a valid structured `action`/`reason` response to a live health probe. Model presence alone no longer marks Laya ready.
+- Laya must authorize run start, every specialist handoff, URL Inspect handoff, and repair/verification workflow decisions. URL runs require Inspect readiness; source repair requires Inspect, Repair, and Verify readiness. Direct specialist invocation also requires Laya authorization. The backend fails closed when Laya is unavailable, rejects a decision, or returns an invalid action.
+- Source-project workers repeat the Laya and specialist readiness gate before any browser testing begins. No site testing starts if setup is incomplete.
+
+### Verified local state
+
+- OS keyring write/read/delete probe: passed; SecretService and libsecret are the configured backends.
+- Existing keyring metadata indicates an OpenRouter credential is stored for Inspect. Its value was not read or exposed. It is not yet verified against the provider because the Inspect model ID is blank. Repair and Verify currently have no configured credentials.
+- Current model IDs for all three specialist routes are blank after removal of old placeholders. User can enter model IDs and API keys in the Agents settings screen.
+- Local Ollama is responding and `laya:latest` is installed. However, the documented `/v1/systemone` decision endpoint currently returns HTTP 400 (`invalid character 's' looking for beginning of value`). Therefore Laya's decision readiness is false and autonomous runs are intentionally blocked. Do not bypass Laya or substitute a different decision model. The local Ollama build/endpoint contract still needs repair.
+- A live API preflight confirmed `secure_store_available=true`, `laya.enabled=false`, Inspect key present but model missing, Repair/Verify keys and models missing, and overall readiness false. A URL-run gate request returned HTTP 503 before creating a run.
+- Backend unittest suite: 31 tests passed, including secret redaction, secure-key metadata, Laya mandatory gate, Laya run veto, Laya decision adapter, provider fallback, and source-workflow safety. Python compileall, Node syntax check, frontend TypeScript/Vite production build, and `git diff --check` passed.
+- No benchmark website was run by the agents. During initial integration checking, one example.com run was inadvertently triggered before the new backend gate had been reloaded; it completed, and its run record and generated evidence were removed immediately. The ten benchmark fixtures were not run.
+- Backend restarted with the new code. It is listening on `127.0.0.1:8000`; frontend Vite remains available. Existing older queued run-history entries were left untouched.
+
+
+## Provider key verification before saving — 6 December 2026
+
+- Replaced the direct-save credential flow with a mandatory provider verification step for OpenRouter, NVIDIA, and Google Gemini. Verification calls each provider's authenticated model-catalogue endpoint and returns a model count plus a bounded list of model IDs/names.
+- The verification request uses the submitted key in memory only. It does not write to the operating-system keyring, SQLite, browser storage, logs, or response payloads. Provider errors are sanitized and do not include response bodies or submitted secrets.
+- The settings UI now requires **Verify connection** before **Save verified key** appears. A successful check displays the available model count and model suggestions. Editing the key or changing provider invalidates the check.
+- The save endpoint independently repeats provider verification before writing to the OS keyring. This prevents callers from bypassing the UI and ensures failed, timed-out, or malformed provider responses cannot store a key. An existing key is only overwritten after the replacement key passes verification and the user explicitly saves it.
+- Provider-specific verification adapters were added for OpenRouter, NVIDIA, and Gemini. OpenRouter authenticates against its protected `/api/v1/key` endpoint before reading the public model catalogue; NVIDIA uses its authenticated `/v1/models` endpoint; Gemini uses `x-goog-api-key` and paginates its model list. Malformed catalogue payloads, invalid credentials, provider errors, and timeouts fail closed.
+- Tests cover provider model counts and auth headers, invalid keys, timeouts, malformed/unreadable responses, verify-without-storage, and preserving an existing key when replacement verification fails.
+- Mandatory Laya gating and the OS keyring storage architecture remain unchanged. No benchmark websites were opened or tested.
+
+- Credentials that predate this verification workflow are marked as unverified and are not eligible for model calls or readiness checks until the user re-enters them, verifies the provider connection, and explicitly saves them. Their existing keyring entries are preserved until that verified replacement is saved or the user removes them.
+
+
+## Laya System One contract repair — 6 December 2026
+
+- Root cause confirmed on the laptop: the Smoke Test adapter was sending multipart/form-data fields (state, questions) and expecting a free-text JSON object with action and reason. The installed laya:latest is a typed System One decision model, not a chat/generate model. Its documented endpoint expects application/json with model, state, and a questions object containing typed questions and criteria. The response shape is answers.<question_id>.choice with probabilities/confidence.
+- Confirmed the local Ollama build is 0.40.16, the laya:latest model is installed with the decision capability, and /api/generate correctly rejects it as unsupported. No generic chat/generate fallback was introduced.
+- Reworked the Laya adapter to send the correct JSON System One contract. It derives the permitted action list from each decision state, converts it into a typed choice question, validates that the returned choice is in the allow-list, validates confidence/probabilities, and maps the typed result into Smoke Test's internal action/reason contract. The reason accurately records the selected choice and confidence; it does not pretend the decision-only model generated free-text rationale.
+- Updated the health probe to ask a typed ready versus stop decision. Decision readiness is true only after a live valid response selecting ready.
+- Added explicit allowed actions to the website audit coordination decision state. Other handoff, run-preflight, repair, verification, and recovery decisions already supply allow-lists.
+- Regression coverage now checks JSON request shape, model selection, typed criteria, valid decision mapping, invalid actions, malformed/missing responses, HTTP errors, non-JSON responses, and missing allow-lists.
+- Live laptop probe succeeded: POST http://127.0.0.1:11434/v1/systemone returned HTTP 200 with a typed choice result. A live Smoke Test decision returned authorize_run with confidence/probability metadata.
+- Live GET /api/settings/preflight after backend restart reports laya.connected=true, model_available=true, decision_ready=true, and enabled=true.
+- Overall Smoke Test readiness remains false because the Inspect/Repair/Verify specialist model IDs and verified provider credentials still need configuration. This is separate from Laya, which is now operational. No benchmark websites were opened or tested.
+- Verification: backend unittest suite **53 passed**; frontend TypeScript/Vite production build passed; Python compilation, browser-worker Node syntax check, and git diff --check passed.
+
+## Clone access, UI/UX reporting and Laya-gated repair — 6 December 2026
+
+- Added an explicit **Open local clone** action in each URL run that has a captured local copy. The backend serves the saved `index.html` and relative assets through a run-scoped route, and restricts access to Smoke Test-managed capture folders with resolved-path and traversal checks.
+- Added **Download UI/UX report**, exporting a readable Markdown report with findings, severity, area, expected/actual behavior, evidence, reproduction steps, coverage and limitations.
+- Expanded the Inspect agent's evaluation brief to cover UX, accessibility, interaction feedback, navigation clarity, forms, keyboard/focus behavior, menus/modals, and user-flow friction. Timeouts, slow responses, and clicks without observed state change are explicitly not defects by themselves. AI findings are promoted only with reproduction steps, evidence, and confidence >= 0.75.
+- The third specialist route is now labelled **Report & verification agent** in the UI and is actively invoked after Inspect during URL audits to produce the user-facing UI/UX summary and prioritized report. It remains the independent patch reviewer during source repair. URL AI reporting now requires both Inspect and Report/Verify routes. The three configurable roles are Inspect/Test, Repair/Debug, and Report/Verify. Laya authorizes both handoffs and remains the mandatory decision coordinator.
+- Corrected the URL workflow so the **Fix confirmed issues** button is enabled only when Laya explicitly selects `begin_local_copy_debug`; raw browser findings alone no longer bypass Laya's next-stage decision.
+- Existing per-agent API-key workflow supports separate credentials for Inspect, Repair, and Verify/Report, with provider verification before save and ordered provider/model backups. Each agent can currently configure up to three provider slots (OpenRouter, NVIDIA, Gemini); the user does not need to enter a key for ChatGPT to test. Keys are only stored after the user's explicit verify-and-save steps.
+- Validation: backend suite **54 tests passed**, including local-copy asset serving and path traversal rejection; frontend TypeScript/Vite production build passed; Python compileall and `git diff --check` passed. No provider keys were entered and no benchmark websites were opened or tested.
