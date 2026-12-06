@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+# Runtime data, uploaded projects, reports and browser evidence
+backend/data/*
+!backend/data/.gitkeep
+backend/workspaces/*
+!backend/workspaces/.gitkeep
+# Frontend
+frontend/node_modules/
+frontend/dist/
+# Tauri build
+src-tauri/target/
+src-tauri/gen/
+# Local artifacts
+*.log
+.DS_Store
+
+# TypeScript incremental build cache
+*.tsbuildinfo

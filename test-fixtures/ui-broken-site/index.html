@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Northstar — Project Workspace</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">N</span><span>northstar</span></div>
+  <nav class="main-nav"><a href="#overview">Overview</a><a href="#projects">Projects</a><a href="#team">Team</a></nav>
+  <div class="profile"><span class="avatar">JD</span><span>Jordan Davis</span><button class="menu-button">☰</button></div>
+</header>
+<main class="layout">
+  <aside class="sidebar">
+    <p class="eyebrow">WORKSPACE</p>
+    <a class="active" href="#overview">▦ Overview</a><a href="#projects">▣ Projects</a><a href="#calendar">▦ Calendar</a><a href="#reports">▤ Reports</a>
+    <p class="eyebrow">MANAGE</p><a href="#team">♧ Team members</a><a href="#settings">⚙ Settings</a>
+    <div class="help-card"><strong>Need a hand?</strong><p>Visit our help centre for tips.</p><button>Get help</button></div>
+  </aside>
+  <section class="content" id="overview">
+    <div class="heading"><div><p class="eyebrow">MONDAY, 12 MAY 2026</p><h1>Good morning, Jordan</h1><p class="muted">Here's what's happening across your workspace.</p></div><button class="primary">＋ Create project</button></div>
+    <div class="stats">
+      <article class="stat"><span>Active projects</span><strong>12</strong><small class="positive">↑ 8.2% this month</small></article>
+      <article class="stat"><span>Tasks completed</span><strong>248</strong><small class="positive">↑ 12.4% this month</small></article>
+      <article class="stat"><span>Overdue tasks</span><strong>07</strong><small class="negative">↑ 3 since last week</small></article>
+      <article class="stat"><span>Team capacity</span><strong>86%</strong><small>Across 8 members</small></article>
+    </div>
+    <div class="section-head"><div><h2>Projects</h2><p class="muted">Track progress and keep work moving.</p></div><a href="#projects">View all projects →</a></div>
+    <div class="project-grid">
+      <article class="project"><div class="project-top"><span class="project-icon purple">✦</span><span class="badge">In progress</span></div><h3>Website redesign</h3><p class="muted">Refresh the company website and improve conversion.</p><div class="progress-label"><span>Progress</span><b>72%</b></div><div class="progress"><i style="width:72%"></i></div><div class="project-foot"><span>◉ 4 members</span><span>Due 24 May</span></div></article>
+      <article class="project"><div class="project-top"><span class="project-icon orange">◈</span><span class="badge warning">At risk</span></div><h3>Mobile application</h3><p class="muted">Ship the next version of the customer app.</p><div class="progress-label"><span>Progress</span><b>38%</b></div><div class="progress"><i style="width:38%"></i></div><div class="project-foot"><span>◉ 6 members</span><span>Due 18 May</span></div></article>
+      <article class="project"><div class="project-top"><span class="project-icon green">◇</span><span class="badge">In progress</span></div><h3>Customer research</h3><p class="muted">Interview customers and map key journeys.</p><div class="progress-label"><span>Progress</span><b>91%</b></div><div class="progress"><i style="width:91%"></i></div><div class="project-foot"><span>◉ 3 members</span><span>Due 30 May</span></div></article>
+    </div>
+    <div class="bottom-grid">
+      <section class="panel"><div class="section-head"><h2>Recent activity</h2><a href="#activity">See all</a></div><div class="activity"><span class="avatar pink">AM</span><p><b>Alex Morgan</b> completed <b>Homepage wireframes</b><small>12 minutes ago</small></p></div><div class="activity"><span class="avatar blue">SK</span><p><b>Sam Kim</b> commented on <b>Mobile application</b><small>1 hour ago</small></p></div><div class="activity"><span class="avatar yellow">RT</span><p><b>Riley Taylor</b> created <b>Customer interviews</b><small>Yesterday</small></p></div></section>
+      <section class="panel"><div class="section-head"><h2>Upcoming deadlines</h2><a href="#calendar">Calendar</a></div><div class="deadline"><span class="date">16<br><small>MAY</small></span><p><b>Mobile app review</b><small>Mobile application</small></p><span class="dot red"></span></div><div class="deadline"><span class="date">18<br><small>MAY</small></span><p><b>Prototype handoff</b><small>Website redesign</small></p><span class="dot orange-dot"></span></div><div class="deadline"><span class="date">21<br><small>MAY</small></span><p><b>Research summary</b><small>Customer research</small></p><span class="dot green-dot"></span></div></section>
+    </div>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

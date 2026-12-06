@@ -1,0 +1,26 @@
+import { invoke } from "@tauri-apps/api/core";
+export type RunStatus = "queued" | "running" | "completed" | "failed" | "blocked";
+export type RunRecord = {id:string;input_type:string;target:string;status:RunStatus;created_at:string;updated_at:string;summary?:string;findings_count?:number;report?:Record<string,unknown>};
+export type Health = {status:string;version:string;browser_worker:boolean;keyring:boolean};
+const isDesktop=window.location.protocol==="tauri:"||window.location.hostname==="tauri.localhost";
+const API=isDesktop?"http://127.0.0.1:8000/api":"/api";
+async function request<T>(path:string,init?:RequestInit):Promise<T>{
+ const response=await fetch(API+path,{...init,headers:{...(init?.body instanceof FormData?{}:{"Content-Type":"application/json"}),...init?.headers}});
+ if(!response.ok){const data=await response.json().catch(()=>({detail:response.statusText}));throw new Error(data.detail||data.message||("Request failed ("+response.status+")"));}
+ return response.json() as Promise<T>;
+}
+export async function restartLocalBackend(){return invoke("restart_backend");}
+export const api={
+ health:()=>request<Health>("/health"),
+ runs:()=>request<RunRecord[]>("/runs"),
+ run:(id:string)=>request<RunRecord>("/runs/"+id),
+ createUrlRun:(url:string)=>request<RunRecord>("/runs",{method:"POST",body:JSON.stringify({input_type:"url",target:url})}),
+ upload:(file:File,inputType:"project"|"apk")=>{const body=new FormData();body.append("file",file);body.append("input_type",inputType);return request<RunRecord>("/uploads",{method:"POST",body});},
+ settings:()=>request<any>("/settings"),
+ usage:()=>request<any>("/usage"),
+ orchestratorStatus:()=>request<any>("/orchestrator/status"),
+ saveSettings:(data:unknown)=>request<any>("/settings",{method:"PUT",body:JSON.stringify(data)}),
+ saveKey:(agent:string,provider:string,apiKey:string)=>request<any>("/settings/keys",{method:"POST",body:JSON.stringify({agent,provider,api_key:apiKey})}),
+ deleteKey:(agent:string,provider:string)=>request<any>("/settings/keys/"+agent+"/"+provider,{method:"DELETE"}),
+ testProvider:(agent:string,provider:string,model:string)=>request<any>("/providers/test",{method:"POST",body:JSON.stringify({agent,provider,model})})
+};
