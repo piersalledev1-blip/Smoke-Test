@@ -23,21 +23,54 @@ MODEL_LIST_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/models",
 }
 
-async def verify_provider_key(provider: str, api_key: str, transport=None) -> dict[str, Any]:
+async def verify_provider_key(provider: str, api_key: str, transport=None, custom_config: dict[str, Any] | None=None) -> dict[str, Any]:
     """Authenticate a temporary key against the provider's model catalogue.
 
     This function never writes to keyring or returns the submitted credential.
     """
-    if provider not in MODEL_LIST_URLS:
+    custom = provider == "custom"
+    if provider not in MODEL_LIST_URLS and not custom:
         raise ProviderFailure(provider, "Unsupported provider.", False)
+    if custom:
+        cfg = custom_config or {}
+        base = str(cfg.get("base_url", "")).strip().rstrip("/")
+        if not base.startswith(("https://", "http://")):
+            raise ProviderFailure(provider, "Custom provider needs a valid HTTP or HTTPS base URL.", False)
+        model_url = str(cfg.get("models_url", "")).strip() or base + "/models"
+        auth_header = str(cfg.get("auth_header", "Authorization")).strip() or "Authorization"
+        auth_prefix = str(cfg.get("auth_prefix", "Bearer")).strip()
+        if not model_url.startswith(("https://", "http://")):
+            raise ProviderFailure(provider, "Custom model catalogue URL must use HTTP or HTTPS.", False)
     key = api_key.strip()
     if len(key) < 8 or len(key) > 500:
         raise ProviderFailure(provider, "API key must contain between 8 and 500 characters.", False)
     timeout = httpx.Timeout(18.0, connect=8.0)
     try:
         async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
-            url = MODEL_LIST_URLS[provider]
+            url = model_url if custom else MODEL_LIST_URLS[provider]
             headers = {"Accept": "application/json"}
+            if custom:
+                headers[auth_header] = (auth_prefix + " " if auth_prefix else "") + key
+                response = await client.get(url, headers=headers)
+                if response.status_code == 401:
+                    raise ProviderFailure(provider, "The API key was rejected. Check that the key is correct.", False)
+                if response.status_code == 403:
+                    raise ProviderFailure(provider, "The key is valid but does not have permission to list models.", False)
+                if response.status_code == 429:
+                    raise ProviderFailure(provider, "The provider rate limit was reached. Wait and try again.", True)
+                if response.status_code >= 500:
+                    raise ProviderFailure(provider, "The provider service is temporarily unavailable.", True)
+                if response.status_code >= 400:
+                    raise ProviderFailure(provider, "Custom provider returned HTTP " + str(response.status_code) + ".", False)
+                try:
+                    payload = response.json()
+                except (ValueError, TypeError):
+                    raise ProviderFailure(provider, "The provider returned an unreadable model catalogue.", False)
+                entries = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(entries, list) or any(not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip() for item in entries):
+                    raise ProviderFailure(provider, "Custom provider must expose an OpenAI-compatible /models catalogue containing data[].id.", False)
+                names = [item["id"].strip() for item in entries]
+                return {"ok": True, "provider": provider, "model_count": len(names), "models": names[:100], "message": "Custom provider connection verified."}
             if provider == "gemini":
                 headers["x-goog-api-key"] = key
                 entries = []
@@ -47,10 +80,16 @@ async def verify_provider_key(provider: str, api_key: str, transport=None) -> di
                     if page_token:
                         params["pageToken"] = page_token
                     response = await client.get(url, headers=headers, params=params)
-                    if response.status_code in (401, 403):
-                        raise ProviderFailure(provider, "The provider rejected this API key. Check the key and its permissions.", False)
+                    if response.status_code == 401:
+                        raise ProviderFailure(provider, "The API key was rejected. Check that the key is correct.", False)
+                    if response.status_code == 403:
+                        raise ProviderFailure(provider, "The key is valid but does not have permission to list models.", False)
+                    if response.status_code == 429:
+                        raise ProviderFailure(provider, "Provider rate limit reached. Wait and try again.", True)
+                    if response.status_code >= 500:
+                        raise ProviderFailure(provider, "Provider service is temporarily unavailable.", True)
                     if response.status_code >= 400:
-                        raise ProviderFailure(provider, "Provider verification failed with HTTP " + str(response.status_code) + ".", response.status_code in RETRYABLE)
+                        raise ProviderFailure(provider, "Provider verification failed with HTTP " + str(response.status_code) + ".", False)
                     try:
                         payload = response.json()
                     except (ValueError, TypeError):
@@ -72,10 +111,16 @@ async def verify_provider_key(provider: str, api_key: str, transport=None) -> di
             if provider == "openrouter":
                 # The model catalogue is public; /key is the authenticated credential check.
                 auth_response = await client.get("https://openrouter.ai/api/v1/key", headers=headers)
-                if auth_response.status_code in (401, 403):
-                    raise ProviderFailure(provider, "The provider rejected this API key. Check the key and its permissions.", False)
+                if auth_response.status_code == 401:
+                    raise ProviderFailure(provider, "The API key was rejected. Check that the key is correct.", False)
+                if auth_response.status_code == 403:
+                    raise ProviderFailure(provider, "The key is valid but does not have permission to access this account.", False)
+                if auth_response.status_code == 429:
+                    raise ProviderFailure(provider, "Provider rate limit reached. Wait and try again.", True)
+                if auth_response.status_code >= 500:
+                    raise ProviderFailure(provider, "Provider service is temporarily unavailable.", True)
                 if auth_response.status_code >= 400:
-                    raise ProviderFailure(provider, "Provider verification failed with HTTP " + str(auth_response.status_code) + ".", auth_response.status_code in RETRYABLE)
+                    raise ProviderFailure(provider, "Provider verification failed with HTTP " + str(auth_response.status_code) + ".", False)
                 try:
                     auth_payload = auth_response.json()
                 except (ValueError, TypeError):
@@ -84,10 +129,16 @@ async def verify_provider_key(provider: str, api_key: str, transport=None) -> di
                 if not isinstance(auth_data, dict) or not any(field in auth_data for field in ("label", "usage", "limit", "is_free_tier", "expires_at")):
                     raise ProviderFailure(provider, "The provider returned an unexpected authentication response.", False)
             response = await client.get(url, headers=headers)
-        if response.status_code in (401, 403):
-            raise ProviderFailure(provider, "The provider rejected this API key. Check the key and its permissions.", False)
+        if response.status_code == 401:
+            raise ProviderFailure(provider, "The API key was rejected. Check that the key is correct.", False)
+        if response.status_code == 403:
+            raise ProviderFailure(provider, "The key is valid but does not have permission to list models.", False)
+        if response.status_code == 429:
+            raise ProviderFailure(provider, "Provider rate limit reached. Wait and try again.", True)
+        if response.status_code >= 500:
+            raise ProviderFailure(provider, "Provider service is temporarily unavailable.", True)
         if response.status_code >= 400:
-            raise ProviderFailure(provider, "Provider verification failed with HTTP " + str(response.status_code) + ".", response.status_code in RETRYABLE)
+            raise ProviderFailure(provider, "Provider verification failed with HTTP " + str(response.status_code) + ".", False)
         try:
             payload = response.json()
         except (ValueError, TypeError):
@@ -154,9 +205,23 @@ async def call_provider(provider: str, model: str, messages: list[dict[str,str]]
                 text="".join(p.get("text","") for p in parts)
                 usage=data.get("usageMetadata",{})
                 return {"text":text,"provider":provider,"model":model,"usage":{"input_tokens":usage.get("promptTokenCount"),"output_tokens":usage.get("candidatesTokenCount")}}
-            if provider not in PROVIDER_URLS:
-                raise ProviderFailure(provider,"Unsupported provider.",False)
-            response=await client.post(PROVIDER_URLS[provider],headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"},json={"model":model,"messages":messages,"max_tokens":max_tokens})
+            if provider == "custom":
+                from .main import connect
+                with connect() as db:
+                    row=db.execute("SELECT value_json FROM settings WHERE key=?", ("custom_provider",)).fetchone()
+                cfg=__import__("json").loads(row["value_json"]) if row else {}
+                base=str(cfg.get("base_url", "")).rstrip("/")
+                header=str(cfg.get("auth_header", "Authorization"))
+                prefix=str(cfg.get("auth_prefix", "Bearer"))
+                if not base: raise ProviderFailure(provider,"Custom provider is not configured.",False)
+                headers={header: (prefix+" " if prefix else "")+key, "Content-Type":"application/json"}
+                endpoint=base+"/chat/completions"
+            else:
+                if provider not in PROVIDER_URLS:
+                    raise ProviderFailure(provider,"Unsupported provider.",False)
+                headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"}
+                endpoint=PROVIDER_URLS[provider]
+            response=await client.post(endpoint,headers=headers,json={"model":model,"messages":messages,"max_tokens":max_tokens})
             if response.status_code>=400:
                 raise ProviderFailure(provider,"HTTP "+str(response.status_code)+": "+response.text[:400],response.status_code in RETRYABLE)
             data=response.json()
@@ -180,7 +245,7 @@ async def invoke_agent(role: str, messages: list[dict[str,str]], routes: dict[st
     for entry in chain:
         provider=entry.get("provider")
         model=entry.get("model")
-        if provider not in ("openrouter","nvidia","gemini") or not model:
+        if provider not in ("openrouter","nvidia","gemini","custom") or not model:
             attempts.append({"provider":provider,"status":"invalid_route"})
             continue
         try:

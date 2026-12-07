@@ -110,5 +110,36 @@ class ProviderVerificationTests(unittest.IsolatedAsyncioTestCase):
         await verify_provider_key("gemini","gemini-token-123",httpx.MockTransport(gemini))
         self.assertEqual(seen["gemini"],"gemini-token-123")
 
+    async def test_custom_openai_compatible_provider_discovers_models(self):
+        seen={}
+        def handler(request):
+            seen["url"]=str(request.url)
+            seen["authorization"]=request.headers.get("X-API-Key")
+            return httpx.Response(200,json={"data":[{"id":"custom-fast"},{"id":"custom-smart"}]})
+        cfg={"name":"Private AI","base_url":"https://ai.example/v1","models_url":"https://ai.example/v1/models","auth_header":"X-API-Key","auth_prefix":""}
+        result=await verify_provider_key("custom","custom-secret-123",httpx.MockTransport(handler),cfg)
+        self.assertEqual(result["model_count"],2)
+        self.assertEqual(result["models"],["custom-fast","custom-smart"])
+        self.assertEqual(seen["authorization"],"custom-secret-123")
+
+    async def test_custom_provider_rejects_invalid_model_catalogue(self):
+        cfg={"name":"Custom","base_url":"https://ai.example/v1"}
+        transport=httpx.MockTransport(lambda request:httpx.Response(200,json={"models":[]}))
+        with self.assertRaises(ProviderFailure) as caught:
+            await verify_provider_key("custom","custom-secret-123",transport,cfg)
+        self.assertIn("OpenAI-compatible",str(caught.exception))
+
+    async def test_provider_rate_limit_is_reported_clearly(self):
+        transport=httpx.MockTransport(lambda request:httpx.Response(429,json={"error":"rate limited"}))
+        with self.assertRaises(ProviderFailure) as caught:
+            await verify_provider_key("nvidia","test-key-123",transport)
+        self.assertIn("rate limit",str(caught.exception).lower())
+
+    async def test_provider_forbidden_is_distinct_from_invalid_key(self):
+        transport=httpx.MockTransport(lambda request:httpx.Response(403,json={"error":"forbidden"}))
+        with self.assertRaises(ProviderFailure) as caught:
+            await verify_provider_key("nvidia","test-key-123",transport)
+        self.assertIn("permission",str(caught.exception).lower())
+
 if __name__=="__main__":
     unittest.main()

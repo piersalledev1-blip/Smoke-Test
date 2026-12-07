@@ -282,11 +282,21 @@ class SmokeTestApiTests(unittest.TestCase):
         self.assertEqual(response.status_code,502)
         self.assertIn("No configured provider",response.json()["detail"])
 
-    def test_route_update_requires_explicit_model_ids(self):
+    def test_route_update_allows_unconfigured_agents_while_setting_up_routes(self):
         routes=self.client.get("/api/settings").json()["agent_routes"]
         routes["inspect"]["primary"]["model"]=""
         response=self.client.put("/api/settings",json={"agent_routes":routes})
-        self.assertEqual(response.status_code,422)
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.json()["agent_routes"]["inspect"]["primary"]["model"],"")
+
+
+    def test_custom_provider_configuration_is_saved_without_secrets(self):
+        routes=self.client.get("/api/settings").json()["agent_routes"]
+        config={"name":"Local Compatible API","base_url":"https://provider.example/v1","models_url":"","auth_header":"Authorization","auth_prefix":"Bearer"}
+        response=self.client.put("/api/settings",json={"agent_routes":routes,"agent_mode":"multi","custom_provider":config})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.json()["custom_provider"]["name"],"Local Compatible API")
+        self.assertNotIn("api_key",response.json()["custom_provider"])
 
     def test_route_update_persists_per_agent_provider_chains(self):
         routes={

@@ -76,6 +76,8 @@ def get_agent_routes() -> dict[str, Any]:
         for entry in [route.get("primary", {}), *route.get("backups", [])]:
             if str(entry.get("model", "")).startswith("test/"):
                 entry["model"] = ""
+        # Empty legacy placeholders are not shown. Backups are added only on demand.
+        route["backups"] = [entry for entry in route.get("backups", []) if str(entry.get("model", "")).strip()]
     return result
 
 def get_effective_agent_routes() -> dict[str, Any]:
@@ -91,7 +93,7 @@ def agent_route_ready(role: str) -> bool:
     for entry in entries:
         provider=entry.get("provider", "")
         model=str(entry.get("model", "")).strip()
-        if provider in ("openrouter", "nvidia", "gemini") and model and not model.startswith("test/") and get_key(provider, route.get("credential_agent", role)):
+        if provider in ("openrouter", "nvidia", "gemini", "custom") and model and not model.startswith("test/") and get_key(provider, route.get("credential_agent", role)):
             return True
     return False
 
@@ -236,17 +238,17 @@ class NewRun(BaseModel):
 
 class KeyInput(BaseModel):
     agent: str = Field(pattern="^(inspect|repair|verify|shared)$")
-    provider: str = Field(pattern="^(openrouter|nvidia|gemini)$")
+    provider: str = Field(pattern="^(openrouter|nvidia|gemini|custom)$")
     api_key: SecretStr
 
 class KeyVerification(BaseModel):
     agent: str = Field(pattern="^(inspect|repair|verify|shared)$")
-    provider: str = Field(pattern="^(openrouter|nvidia|gemini)$")
+    provider: str = Field(pattern="^(openrouter|nvidia|gemini|custom)$")
     api_key: SecretStr
 
 class ProviderTest(BaseModel):
     agent: str = Field(default="shared", pattern="^(inspect|repair|verify|shared)$")
-    provider: str = Field(pattern="^(openrouter|nvidia|gemini)$")
+    provider: str = Field(pattern="^(openrouter|nvidia|gemini|custom)$")
     model: str = Field(min_length=2, max_length=200)
 
 class LocalProjectInput(BaseModel):
@@ -707,20 +709,23 @@ async def get_settings():
     configured=[]
     if kr:
         for agent in ("inspect","repair","verify","shared"):
-            for provider in ("openrouter","nvidia","gemini"):
+            for provider in ("openrouter","nvidia","gemini","custom"):
                 try:
                     username=agent+":"+provider
                     if kr.get_password("smoke-test",username):
                         configured.append({"agent":agent,"provider":provider,"verified":kr.get_password("smoke-test-verification",username)=="verified"})
                 except Exception:
                     pass
-        for provider in ("openrouter","nvidia","gemini"):
+        for provider in ("openrouter","nvidia","gemini","custom"):
             try:
                 if kr.get_password("smoke-test",provider):
                     configured.append({"agent":"shared","provider":provider,"verified":kr.get_password("smoke-test-verification",provider)=="verified"})
             except Exception:
                 pass
-    return {"agent_routes":routes,"agent_mode":get_agent_mode(),"configured_credentials":configured,"secure_store_available":kr is not None}
+    with connect() as db:
+        custom_row=db.execute("SELECT value_json FROM settings WHERE key='custom_provider'").fetchone()
+    custom_provider=json.loads(custom_row["value_json"]) if custom_row else {"name":"","base_url":"","models_url":"","auth_header":"Authorization","auth_prefix":"Bearer"}
+    return {"agent_routes":routes,"agent_mode":get_agent_mode(),"configured_credentials":configured,"secure_store_available":kr is not None,"custom_provider":custom_provider}
 
 @app.get("/api/settings/preflight")
 async def settings_preflight():
@@ -732,13 +737,13 @@ async def settings_preflight():
         route=route_map.get(role, {})
         entries=[route.get("primary", {}), *route.get("backups", [])]
         model_ready=any(bool(str(item.get("model", "")).strip()) and not str(item.get("model", "")).startswith("test/") for item in entries)
-        credential_ready=any(bool(get_key(item.get("provider", ""), route.get("credential_agent", role))) for item in entries if item.get("provider") in ("openrouter", "nvidia", "gemini"))
+        credential_ready=any(bool(get_key(item.get("provider", ""), route.get("credential_agent", role))) for item in entries if item.get("provider") in ("openrouter", "nvidia", "gemini", "custom"))
         kr=keyring_module()
         credential_saved=False
         if kr:
             for item in entries:
                 provider=item.get("provider", "")
-                if provider not in ("openrouter", "nvidia", "gemini"):
+                if provider not in ("openrouter", "nvidia", "gemini", "custom"):
                     continue
                 owner=route.get("credential_agent", role)
                 usernames=[owner+":"+provider,"shared:"+provider,provider]
@@ -750,6 +755,15 @@ async def settings_preflight():
 
 @app.put("/api/settings")
 async def put_settings(payload: dict[str,Any]):
+    custom=payload.get("custom_provider")
+    if custom is not None:
+        if not isinstance(custom,dict) or not str(custom.get("name","")).strip() or not str(custom.get("base_url","")).startswith(("https://","http://")):
+            raise HTTPException(422,"Enter a custom provider name and a valid HTTP or HTTPS base URL.")
+        custom={k:str(custom.get(k,"")).strip() for k in ("name","base_url","models_url","auth_header","auth_prefix")}
+        custom["auth_header"]=custom["auth_header"] or "Authorization"
+        custom["auth_prefix"]=custom["auth_prefix"] or "Bearer"
+        with connect() as db:
+            db.execute("INSERT INTO settings(key,value_json) VALUES('custom_provider',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(json.dumps(custom),))
     routes=payload.get("agent_routes")
     if not isinstance(routes,dict):
         raise HTTPException(422,"Provide agent routing settings.")
@@ -769,7 +783,7 @@ async def put_settings(payload: dict[str,Any]):
         if len(chain)>12:
             raise HTTPException(422,"Each agent may have at most 12 provider entries.")
         for entry in chain:
-            if entry.get("provider") not in ("openrouter","nvidia","gemini") or not isinstance(entry.get("model"),str) or not entry["model"].strip():
+            if entry.get("provider") not in ("openrouter","nvidia","gemini","custom") or not isinstance(entry.get("model", ""),str):
                 raise HTTPException(422,"Provider route entry is invalid.")
     with connect() as db:
         db.execute("INSERT INTO settings(key,value_json) VALUES('agent_routes',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(json.dumps(routes),))
@@ -781,10 +795,16 @@ async def verify_provider(payload: KeyVerification):
     from .providers import verify_provider_key, ProviderFailure
     secret=payload.api_key.get_secret_value().strip()
     try:
-        result=await verify_provider_key(payload.provider,secret)
+        custom_cfg=None
+        if payload.provider=="custom":
+            with connect() as db:
+                row=db.execute("SELECT value_json FROM settings WHERE key='custom_provider'").fetchone()
+            custom_cfg=json.loads(row["value_json"]) if row else None
+        result=await verify_provider_key(payload.provider,secret,custom_config=custom_cfg)
         return {**result,"agent":payload.agent,"secret_returned":False}
     except ProviderFailure as exc:
-        status=401 if "rejected" in str(exc).lower() else (504 if "timed out" in str(exc).lower() else 502)
+        message=str(exc).lower()
+        status=401 if "rejected" in message else 403 if "permission" in message else 429 if "rate limit" in message else 504 if "timed out" in message else 503 if "temporarily unavailable" in message or "could not reach" in message else 502
         raise HTTPException(status, str(exc))
 
 @app.post("/api/settings/keys")
@@ -799,9 +819,15 @@ async def put_key(payload: KeyInput):
     # The existing credential is left intact if verification fails.
     from .providers import verify_provider_key, ProviderFailure
     try:
-        verification=await verify_provider_key(payload.provider,secret)
+        custom_cfg=None
+        if payload.provider=="custom":
+            with connect() as db:
+                row=db.execute("SELECT value_json FROM settings WHERE key='custom_provider'").fetchone()
+            custom_cfg=json.loads(row["value_json"]) if row else None
+        verification=await verify_provider_key(payload.provider,secret,custom_config=custom_cfg)
     except ProviderFailure as exc:
-        status=401 if "rejected" in str(exc).lower() else (504 if "timed out" in str(exc).lower() else 502)
+        message=str(exc).lower()
+        status=401 if "rejected" in message else 403 if "permission" in message else 429 if "rate limit" in message else 504 if "timed out" in message else 503 if "temporarily unavailable" in message or "could not reach" in message else 502
         raise HTTPException(status, str(exc))
     username=payload.agent+":"+payload.provider
     old_secret=None
@@ -833,7 +859,7 @@ async def put_key(payload: KeyInput):
 
 @app.delete("/api/settings/keys/{agent}/{provider}")
 async def delete_key(agent: str, provider: str):
-    if agent not in ("inspect","repair","verify","shared") or provider not in ("openrouter","nvidia","gemini"):
+    if agent not in ("inspect","repair","verify","shared") or provider not in ("openrouter","nvidia","gemini","custom"):
         raise HTTPException(404,"Unknown agent or provider.")
     kr=keyring_module()
     if not kr:
