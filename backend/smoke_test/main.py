@@ -707,19 +707,24 @@ async def get_settings():
     routes=get_agent_routes()
     kr=keyring_module()
     configured=[]
+    with connect() as db:
+        catalogue_row=db.execute("SELECT value_json FROM settings WHERE key='provider_catalogues'").fetchone()
+    catalogues=json.loads(catalogue_row["value_json"]) if catalogue_row else {}
     if kr:
         for agent in ("inspect","repair","verify","shared"):
             for provider in ("openrouter","nvidia","gemini","custom"):
                 try:
                     username=agent+":"+provider
                     if kr.get_password("smoke-test",username):
-                        configured.append({"agent":agent,"provider":provider,"verified":kr.get_password("smoke-test-verification",username)=="verified"})
+                        verified=kr.get_password("smoke-test-verification",username)=="verified"
+                        configured.append({"agent":agent,"provider":provider,"verified":verified,"model_count":catalogues.get(username,{}).get("model_count") if verified else None})
                 except Exception:
                     pass
         for provider in ("openrouter","nvidia","gemini","custom"):
             try:
                 if kr.get_password("smoke-test",provider):
-                    configured.append({"agent":"shared","provider":provider,"verified":kr.get_password("smoke-test-verification",provider)=="verified"})
+                    verified=kr.get_password("smoke-test-verification",provider)=="verified"
+                    configured.append({"agent":"shared","provider":provider,"verified":verified,"model_count":catalogues.get("shared:"+provider,catalogues.get(provider,{})).get("model_count") if verified else None})
             except Exception:
                 pass
     with connect() as db:
@@ -790,72 +795,68 @@ async def put_settings(payload: dict[str,Any]):
         db.execute("INSERT INTO settings(key,value_json) VALUES('agent_mode',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(json.dumps(mode),))
     return await get_settings()
 
-@app.post("/api/providers/verify")
-async def verify_provider(payload: KeyVerification):
-    from .providers import verify_provider_key, ProviderFailure
-    secret=payload.api_key.get_secret_value().strip()
-    try:
-        custom_cfg=None
-        if payload.provider=="custom":
-            with connect() as db:
-                row=db.execute("SELECT value_json FROM settings WHERE key='custom_provider'").fetchone()
-            custom_cfg=json.loads(row["value_json"]) if row else None
-        result=await verify_provider_key(payload.provider,secret,custom_config=custom_cfg)
-        return {**result,"agent":payload.agent,"secret_returned":False}
-    except ProviderFailure as exc:
-        message=str(exc).lower()
-        status=401 if "rejected" in message else 403 if "permission" in message else 429 if "rate limit" in message else 504 if "timed out" in message else 503 if "temporarily unavailable" in message or "could not reach" in message else 502
-        raise HTTPException(status, str(exc))
-
-@app.post("/api/settings/keys")
-async def put_key(payload: KeyInput):
+async def verify_and_store_key(agent: str, provider: str, secret: str) -> dict[str,Any]:
     kr=keyring_module()
     if not kr:
         raise HTTPException(503,"No usable operating-system keyring is available. Smoke Test will not store API keys in plaintext.")
-    secret=payload.api_key.get_secret_value().strip()
-    if len(secret) < 8 or len(secret) > 500:
-        raise HTTPException(422,"API key must contain between 8 and 500 characters.")
-    # Defence in depth: save re-verifies the submitted key before touching keyring.
-    # The existing credential is left intact if verification fails.
     from .providers import verify_provider_key, ProviderFailure
     try:
         custom_cfg=None
-        if payload.provider=="custom":
+        if provider=="custom":
             with connect() as db:
                 row=db.execute("SELECT value_json FROM settings WHERE key='custom_provider'").fetchone()
             custom_cfg=json.loads(row["value_json"]) if row else None
-        verification=await verify_provider_key(payload.provider,secret,custom_config=custom_cfg)
+        verification=await verify_provider_key(provider,secret,custom_config=custom_cfg)
+        if verification.get("provider")!=provider or verification.get("ok") is not True:
+            raise ProviderFailure(provider,"The provider verification adapter returned a mismatched result.",False)
     except ProviderFailure as exc:
         message=str(exc).lower()
         status=401 if "rejected" in message else 403 if "permission" in message else 429 if "rate limit" in message else 504 if "timed out" in message else 503 if "temporarily unavailable" in message or "could not reach" in message else 502
-        raise HTTPException(status, str(exc))
-    username=payload.agent+":"+payload.provider
-    old_secret=None
-    old_marker=None
+        raise HTTPException(status,str(exc))
+    username=agent+":"+provider
+    old_secret=old_marker=None
     try:
         old_secret=kr.get_password("smoke-test",username)
         old_marker=kr.get_password("smoke-test-verification",username)
         kr.set_password("smoke-test",username,secret)
         if kr.get_password("smoke-test",username)!=secret:
-            raise RuntimeError("Keyring verification did not match.")
+            raise RuntimeError("Keyring write could not be confirmed.")
         kr.set_password("smoke-test-verification",username,"verified")
         if kr.get_password("smoke-test-verification",username)!="verified":
-            raise RuntimeError("Credential verification metadata could not be stored.")
+            raise RuntimeError("Verification metadata could not be confirmed.")
+        with connect() as db:
+            row=db.execute("SELECT value_json FROM settings WHERE key='provider_catalogues'").fetchone()
+            catalogues=json.loads(row["value_json"]) if row else {}
+            catalogues[username]={"model_count":verification["model_count"],"models":verification["models"]}
+            db.execute("INSERT INTO settings(key,value_json) VALUES('provider_catalogues',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(json.dumps(catalogues),))
     except Exception:
-        # Restore the previous value if the credential or its verification marker cannot be committed.
         try:
-            if old_secret:
-                kr.set_password("smoke-test",username,old_secret)
-            else:
-                kr.delete_password("smoke-test",username)
-            if old_marker:
-                kr.set_password("smoke-test-verification",username,old_marker)
-            else:
-                kr.delete_password("smoke-test-verification",username)
+            if old_secret is not None: kr.set_password("smoke-test",username,old_secret)
+            else: kr.delete_password("smoke-test",username)
+            if old_marker is not None: kr.set_password("smoke-test-verification",username,old_marker)
+            else: kr.delete_password("smoke-test-verification",username)
         except Exception:
             pass
         raise HTTPException(503,"Could not securely store the verified credential. Check that the operating-system keyring is unlocked and available.")
-    return {"saved":True,"agent":payload.agent,"provider":payload.provider,"secret_returned":False,"verified":True,"model_count":verification["model_count"],"models":verification["models"]}
+    return {"saved":True,"agent":agent,"provider":provider,"secret_returned":False,"verified":True,"model_count":verification["model_count"],"models":verification["models"]}
+
+@app.post("/api/providers/verify")
+async def verify_provider(payload: KeyVerification):
+    # Bind verification to the provider actually selected in the persisted route.
+    routes=get_agent_routes()
+    role="inspect" if get_agent_mode()=="single" else payload.agent
+    route=routes.get(role,{})
+    entries=[route.get("primary",{}),*(route.get("backups",[]) or [])]
+    if payload.agent!="shared" and not any(item.get("provider")==payload.provider for item in entries):
+        raise HTTPException(409,"The selected provider no longer matches this agent route. Refresh settings and try again.")
+    return await verify_and_store_key(payload.agent,payload.provider,payload.api_key.get_secret_value().strip())
+
+@app.post("/api/settings/keys")
+async def put_key(payload: KeyInput):
+    secret=payload.api_key.get_secret_value().strip()
+    if len(secret)<8 or len(secret)>500:
+        raise HTTPException(422,"API key must contain between 8 and 500 characters.")
+    return await verify_and_store_key(payload.agent,payload.provider,secret)
 
 @app.delete("/api/settings/keys/{agent}/{provider}")
 async def delete_key(agent: str, provider: str):
@@ -873,6 +874,11 @@ async def delete_key(agent: str, provider: str):
         kr.delete_password("smoke-test-verification",username)
     except Exception:
         pass
+    with connect() as db:
+        row=db.execute("SELECT value_json FROM settings WHERE key='provider_catalogues'").fetchone()
+        catalogues=json.loads(row["value_json"]) if row else {}
+        catalogues.pop(username,None)
+        db.execute("INSERT INTO settings(key,value_json) VALUES('provider_catalogues',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(json.dumps(catalogues),))
     return {"deleted":True,"provider":provider}
 
 class AgentInvoke(BaseModel):

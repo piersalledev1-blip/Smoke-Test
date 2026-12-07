@@ -13,6 +13,9 @@ class SmokeTestApiTests(unittest.TestCase):
         with connect() as db:
             mode=db.execute("SELECT value_json FROM settings WHERE key='agent_mode'").fetchone()
         self.original_mode=mode["value_json"] if mode else None
+        with connect() as db:
+            catalogue=db.execute("SELECT value_json FROM settings WHERE key='provider_catalogues'").fetchone()
+        self.original_catalogues=catalogue["value_json"] if catalogue else None
 
     def tearDown(self):
         # API tests share a laptop database; restore the exact saved route payload.
@@ -25,6 +28,10 @@ class SmokeTestApiTests(unittest.TestCase):
                 db.execute("DELETE FROM settings WHERE key='agent_mode'")
             else:
                 db.execute("INSERT INTO settings(key,value_json) VALUES('agent_mode',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(self.original_mode,))
+            if self.original_catalogues is None:
+                db.execute("DELETE FROM settings WHERE key='provider_catalogues'")
+            else:
+                db.execute("INSERT INTO settings(key,value_json) VALUES('provider_catalogues',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(self.original_catalogues,))
 
     def test_health_reports_real_capabilities(self):
         response=self.client.get("/api/health")
@@ -157,7 +164,7 @@ class SmokeTestApiTests(unittest.TestCase):
             memory.values[("smoke-test-verification","inspect:openrouter")]= "verified"
             self.assertEqual(get_key("openrouter","inspect"),"legacy-unverified-key")
 
-    def test_provider_verification_returns_model_count_without_saving_key(self):
+    def test_provider_verification_auto_saves_verified_key_and_returns_model_count(self):
         from unittest.mock import AsyncMock
         class MemoryKeyring:
             values={}
@@ -165,13 +172,21 @@ class SmokeTestApiTests(unittest.TestCase):
             def get_password(self,service,user): return self.values.get((service,user))
             def delete_password(self,service,user): self.values.pop((service,user),None)
         memory=MemoryKeyring()
-        result={"ok":True,"provider":"gemini","model_count":3,"models":["models/a","models/b","models/c"],"message":"Provider connection verified."}
+        result={"ok":True,"provider":"openrouter","model_count":3,"models":["models/a","models/b","models/c"],"message":"Provider connection verified."}
+        routes=self.client.get("/api/settings").json()["agent_routes"]
+        routes["inspect"]["primary"]["model"]="models/selected-primary"
+        self.client.put("/api/settings",json={"agent_routes":routes,"agent_mode":"multi"})
         with patch("smoke_test.main.keyring_module",return_value=memory), patch("smoke_test.providers.verify_provider_key",new=AsyncMock(return_value=result)):
-            response=self.client.post("/api/providers/verify",json={"agent":"inspect","provider":"gemini","api_key":"temporary-test-key-123"})
+            response=self.client.post("/api/providers/verify",json={"agent":"inspect","provider":"openrouter","api_key":"temporary-test-key-123"})
             self.assertEqual(response.status_code,200)
             self.assertEqual(response.json()["model_count"],3)
-            self.assertEqual(memory.values,{})
+            self.assertEqual(memory.values[("smoke-test","inspect:openrouter")],"temporary-test-key-123")
+            self.assertEqual(memory.values[("smoke-test-verification","inspect:openrouter")],"verified")
             self.assertNotIn("temporary-test-key-123",response.text)
+            settings=self.client.get("/api/settings").json()
+            self.assertTrue(any(c["agent"]=="inspect" and c["provider"]=="openrouter" and c["verified"] and c["model_count"]==3 for c in settings["configured_credentials"]))
+            self.assertEqual(settings["agent_routes"]["inspect"]["primary"]["model"],"models/selected-primary")
+            self.assertNotIn("temporary-test-key-123",json.dumps(settings))
 
     def test_failed_verification_never_stores_or_replaces_existing_key(self):
         from unittest.mock import AsyncMock
@@ -210,6 +225,46 @@ class SmokeTestApiTests(unittest.TestCase):
             response=self.client.post("/api/providers/verify",json={"agent":"repair","provider":"nvidia","api_key":"temporary-timeout-key"})
         self.assertEqual(response.status_code,504)
         self.assertNotIn("temporary-timeout-key",response.text)
+
+
+    def test_verification_rejects_provider_that_does_not_match_selected_agent_route(self):
+        from unittest.mock import AsyncMock
+        with patch("smoke_test.providers.verify_provider_key",new=AsyncMock()) as verifier:
+            response=self.client.post("/api/providers/verify",json={"agent":"inspect","provider":"gemini","api_key":"mismatched-provider-key"})
+        self.assertEqual(response.status_code,409)
+        verifier.assert_not_awaited()
+        self.assertNotIn("mismatched-provider-key",response.text)
+
+
+    def test_verification_rejects_mismatched_provider_adapter_result_without_storage(self):
+        from unittest.mock import AsyncMock
+        class MemoryKeyring:
+            values={}
+            def set_password(self,service,user,value): self.values[(service,user)]=value
+            def get_password(self,service,user): return self.values.get((service,user))
+            def delete_password(self,service,user): self.values.pop((service,user),None)
+        memory=MemoryKeyring()
+        with patch("smoke_test.main.keyring_module",return_value=memory), patch("smoke_test.providers.verify_provider_key",new=AsyncMock(return_value={"ok":True,"provider":"gemini","model_count":4,"models":[],"message":"wrong adapter"})):
+            response=self.client.post("/api/providers/verify",json={"agent":"inspect","provider":"openrouter","api_key":"provider-binding-key"})
+        self.assertEqual(response.status_code,502)
+        self.assertEqual(memory.values,{})
+        self.assertNotIn("provider-binding-key",response.text)
+
+    def test_auto_save_preserves_other_existing_agent_credentials(self):
+        from unittest.mock import AsyncMock
+        class MemoryKeyring:
+            values={("smoke-test","repair:nvidia"):"existing-repair-key-123",("smoke-test-verification","repair:nvidia"):"verified"}
+            def set_password(self,service,user,value): self.values[(service,user)]=value
+            def get_password(self,service,user): return self.values.get((service,user))
+            def delete_password(self,service,user): self.values.pop((service,user),None)
+        memory=MemoryKeyring()
+        with patch("smoke_test.main.keyring_module",return_value=memory), patch("smoke_test.providers.verify_provider_key",new=AsyncMock(return_value={"ok":True,"provider":"openrouter","model_count":1,"models":["test/model"],"message":"verified"})):
+            response=self.client.post("/api/providers/verify",json={"agent":"inspect","provider":"openrouter","api_key":"new-inspection-key-123"})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(memory.values[("smoke-test","repair:nvidia")],"existing-repair-key-123")
+        self.assertEqual(memory.values[("smoke-test-verification","repair:nvidia")],"verified")
+        self.assertNotIn("existing-repair-key-123",response.text)
+        self.assertNotIn("new-inspection-key-123",response.text)
 
     def test_single_model_mode_reuses_inspect_route_for_three_roles(self):
         routes={"inspect":{"primary":{"provider":"openrouter","model":"unit/shared-model"},"backups":[]},"repair":{"primary":{"provider":"nvidia","model":"unit/unused"},"backups":[]},"verify":{"primary":{"provider":"gemini","model":"unit/unused"},"backups":[]}}
