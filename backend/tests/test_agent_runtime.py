@@ -1,3 +1,7 @@
+try:
+    import testenv  # noqa: F401  (isolates the suite from the live data directory)
+except ModuleNotFoundError:  # ``python -m unittest tests.<module>``
+    from . import testenv  # noqa: F401
 import json
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -103,6 +107,17 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['result']['summary'],'completed with retrieved evidence')
         self.assertIsNone(invoke.await_args_list[2].kwargs['tools'])
         self.assertTrue(any('already completed' in str(m.get('content','')) for m in invoke.await_args_list[2].args[1]))
+
+    async def test_tool_calls_are_not_executed_once_the_loop_is_closed(self):
+        plan=plan_response()
+        repeated=response([call('get_task_context',ident='2'),call('get_task_context',ident='3')])
+        late=response([call('record_candidate_finding',{'title':'Late','severity':'high','area':'UI','reproduction_steps':['step'],'expected':'a','actual':'b','evidence':'c','confidence':0.5},ident='4')])
+        final=response(text='{"summary":"closed","issues":[]}')
+        with patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan,repeated,late,final])) as invoke:
+            result=await run_agent('inspect','Inspect evidence',{'stage':'test'},{'inspect':{}},100)
+        self.assertEqual(result['result']['issues'],[])
+        self.assertTrue(any('Tool use is closed' in str(m.get('content','')) for m in invoke.await_args_list[3].args[1]))
+        self.assertEqual([x['status'] for x in result['trace']][-1],'rejected')
 
 
 if __name__=='__main__':

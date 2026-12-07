@@ -3,12 +3,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from smoke_test.source_workflow import decide, parse_json, safe_file
+from smoke_test.source_workflow import decide, parse_json, ready, safe_file
 
 
 class SourceWorkflowUnitTests(unittest.TestCase):
     def test_agent_json_response_extracts_object(self):
         self.assertEqual(parse_json('result: {"approved": true}'), {"approved": True})
+
+    def test_custom_provider_routes_are_ready_for_the_source_workflow(self):
+        routes = {role: {"primary": {"provider": "custom", "model": "compatible-model"}} for role in ("inspect", "repair", "verify")}
+        with patch("smoke_test.source_workflow.get_key", return_value="stored-secret"):
+            for role in ("inspect", "repair", "verify"):
+                self.assertTrue(ready(routes, role))
 
     def test_patch_can_only_change_existing_static_source(self):
         with tempfile.TemporaryDirectory() as folder:

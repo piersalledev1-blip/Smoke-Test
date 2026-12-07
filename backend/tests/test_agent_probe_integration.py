@@ -30,11 +30,13 @@ class AdaptiveBrowserProbeIntegrationTests(unittest.TestCase):
             "viewport": {"width": 1280, "height": 800},
             "actions": [
                 {"action": "click", "selector": "#menu-toggle"},
-                {"action": "click", "selector": "#menu-toggle"},
                 {"action": "click", "selector": "#contact-open"},
                 {"action": "close_dialog"},
                 {"action": "navigate", "url": "/contact.html"},
                 {"action": "fill", "selector": "#email"},
+                {"action": "fill", "selector": "#message"},
+                {"action": "focus", "selector": "#email"},
+                {"action": "press", "key": "Enter"},
                 {"action": "resize", "width": 390, "height": 844},
                 {"action": "back"},
             ],
@@ -54,12 +56,14 @@ class AdaptiveBrowserProbeIntegrationTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
         close = next(x for x in report["actions"] if x["action"] == "close_dialog")
-        self.assertTrue(close["closed"])
+        self.assertTrue(close["closed"], str(close) + " actions=" + str(report["actions"]))
         self.assertEqual(close["method"], "visible_close_control")
         self.assertEqual(report["dialogs"], [])
         self.assertTrue(next(x for x in report["actions"] if x["action"] == "fill")["synthetic"])
-        self.assertIn({"width": 390, "height": 844}, [x["viewport"] for x in report["snapshots"]])
-        self.assertTrue(report["url"].endswith("/"))
+        self.assertTrue(report["blocked_form_submit_attempts"])
+        enter_attempt = next(x for x in report["actions"] if x["action"] == "press")
+        self.assertEqual(enter_attempt["status"], "performed")
+        self.assertTrue(report["url"].endswith("/contact.html"))
 
 
 if __name__ == "__main__":

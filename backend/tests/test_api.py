@@ -1,3 +1,7 @@
+try:
+    import testenv  # noqa: F401  (isolates the suite from the live data directory)
+except ModuleNotFoundError:  # ``python -m unittest tests.<module>``
+    from . import testenv  # noqa: F401
 import io, json, tempfile, unittest, zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -48,6 +52,13 @@ class SmokeTestApiTests(unittest.TestCase):
         self.assertIn("browser_worker",body)
         self.assertIn("keyring",body)
 
+
+    def test_user_test_instructions_are_optional_and_bounded(self):
+        base={"input_type":"url","target":"https://example.com"}
+        self.assertEqual(NewRun.model_validate(base).instructions, "")
+        self.assertEqual(NewRun.model_validate({**base,"instructions":"Check mobile navigation"}).instructions, "Check mobile navigation")
+        with self.assertRaises(Exception):
+            NewRun.model_validate({**base,"instructions":"x"*4001})
 
     def test_website_runs_are_always_visual(self):
         visual=NewRun.model_validate({"input_type":"url","target":"https://example.com"})
@@ -451,6 +462,26 @@ class SmokeTestApiTests(unittest.TestCase):
             gate.return_value=None
             response=self.client.post("/api/uploads",data={"input_type":"project"},files={"file":("windows-unsafe.zip",archive.getvalue(),"application/zip")})
         self.assertEqual(response.status_code,422)
+
+    def test_rejects_cross_site_mutations_and_unknown_hosts(self):
+        cross_site=self.client.post("/api/uploads",data={"input_type":"apk"},headers={"Origin":"https://evil.example"},files={"file":("sample.apk",b"x","application/vnd.android.package-archive")})
+        self.assertEqual(cross_site.status_code,403)
+        unknown_host=self.client.get("/api/health",headers={"Host":"rebind.evil.example"})
+        self.assertIn(unknown_host.status_code,(400,421,403))
+
+    def test_custom_provider_requires_https_and_blocks_private_targets(self):
+        routes=self.client.get("/api/settings").json()["agent_routes"]
+        for base in ("http://provider.example/v1","https://127.0.0.1/v1","https://169.254.169.254/latest"):
+            response=self.client.put("/api/settings",json={"agent_routes":routes,"custom_provider":{"name":"Unsafe","base_url":base}})
+            self.assertEqual(response.status_code,422,base)
+
+    def test_stored_reports_redact_credential_shapes(self):
+        from smoke_test.redaction import redact_json_text
+        payload=json.dumps({"note":"Authorization: Bearer abcdefghijklmnop123456","key":"sk-abcdefgh12345678","token_field":"token=supersecretvalue123"})
+        cleaned=redact_json_text(payload)
+        for secret in ("abcdefghijklmnop123456","sk-abcdefgh12345678","supersecretvalue123"):
+            self.assertNotIn(secret,cleaned)
+        self.assertIn("[REDACTED]",cleaned)
 
 if __name__=="__main__":
     unittest.main()

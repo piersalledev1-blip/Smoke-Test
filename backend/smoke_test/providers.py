@@ -1,8 +1,13 @@
 from __future__ import annotations
 from typing import Any
+import asyncio
+import ipaddress
 import json
+import os
+import socket
 import httpx
 import keyring
+from urllib.parse import urlparse
 
 PROVIDER_URLS = {
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
@@ -16,6 +21,62 @@ class ProviderFailure(Exception):
         self.provider=provider
         self.retryable=retryable
 
+
+BLOCKED_METADATA_HOSTS = {"metadata", "metadata.google.internal", "instance-data"}
+
+
+def _is_public_address(address: str) -> bool:
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped:
+        parsed = parsed.ipv4_mapped
+    return parsed.is_global
+
+
+def _loopback_test_mode() -> bool:
+    return os.getenv("SMOKE_TEST_ALLOW_CUSTOM_HTTP", "0") == "1"
+
+
+async def ensure_safe_outbound_url(url: str, *, resolve: bool = True, label: str = "Provider URL", provider: str = "custom") -> str:
+    """Validate a user-supplied provider URL to prevent SSRF and cleartext exposure.
+
+    HTTPS is required. Plain HTTP is accepted only for an explicitly enabled
+    loopback test server. When ``resolve`` is set, every DNS answer must be a
+    public address, which blocks private, loopback, link-local and metadata
+    targets before a request is made.
+    """
+    raw = str(url or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise ProviderFailure(provider, label + " must be a valid HTTPS URL.", False)
+    if parsed.username or parsed.password:
+        raise ProviderFailure(provider, label + " must not contain embedded credentials.", False)
+    host = parsed.hostname.lower()
+    if host in BLOCKED_METADATA_HOSTS or host.endswith(".metadata.google.internal"):
+        raise ProviderFailure(provider, label + " must not target a cloud metadata service.", False)
+    if parsed.scheme == "http" and not (_loopback_test_mode() and host in {"localhost", "127.0.0.1", "::1"}):
+        raise ProviderFailure(provider, label + " must use HTTPS. Cleartext HTTP is allowed only for an explicitly enabled loopback test server.", False)
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None and not _is_public_address(str(literal)):
+        if not (_loopback_test_mode() and literal.is_loopback):
+            raise ProviderFailure(provider, label + " points at a private, loopback, or link-local address.", False)
+    if resolve:
+        try:
+            records = await asyncio.to_thread(
+                socket.getaddrinfo, host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM
+            )
+        except OSError:
+            raise ProviderFailure(provider, label + " host could not be resolved.", False)
+        addresses = {item[4][0] for item in records}
+        if not addresses or any(not _is_public_address(address) for address in addresses):
+            if not (_loopback_test_mode() and addresses and all(ipaddress.ip_address(address).is_loopback for address in addresses)):
+                raise ProviderFailure(provider, label + " resolves to a private, loopback, or link-local address.", False)
+    return raw
 
 
 MODEL_LIST_URLS = {
@@ -35,13 +96,13 @@ async def verify_provider_key(provider: str, api_key: str, transport=None, custo
     if custom:
         cfg = custom_config or {}
         base = str(cfg.get("base_url", "")).strip().rstrip("/")
-        if not base.startswith(("https://", "http://")):
-            raise ProviderFailure(provider, "Custom provider needs a valid HTTP or HTTPS base URL.", False)
+        if not base:
+            raise ProviderFailure(provider, "Custom provider needs a valid HTTPS base URL.", False)
         model_url = str(cfg.get("models_url", "")).strip() or base + "/models"
         auth_header = str(cfg.get("auth_header", "Authorization")).strip() or "Authorization"
         auth_prefix = str(cfg.get("auth_prefix", "Bearer")).strip()
-        if not model_url.startswith(("https://", "http://")):
-            raise ProviderFailure(provider, "Custom model catalogue URL must use HTTP or HTTPS.", False)
+        await ensure_safe_outbound_url(base, resolve=transport is None, label="Custom provider base URL")
+        await ensure_safe_outbound_url(model_url, resolve=transport is None, label="Custom model catalogue URL")
     key = api_key.strip()
     if len(key) < 8 or len(key) > 500:
         raise ProviderFailure(provider, "API key must contain between 8 and 500 characters.", False)
@@ -186,7 +247,7 @@ def read_secret(provider: str, agent: str="shared") -> str | None:
         return None
     return None
 
-async def call_provider(provider: str, model: str, messages: list[dict[str,Any]], max_tokens: int=700, agent: str="shared", tools: list[dict[str,Any]] | None=None, tool_choice: str | dict[str,Any] | None=None) -> dict[str,Any]:
+async def call_provider(provider: str, model: str, messages: list[dict[str,Any]], max_tokens: int=700, agent: str="shared", tools: list[dict[str,Any]] | None=None, tool_choice: str | dict[str,Any] | None=None, reasoning_effort: str | None=None) -> dict[str,Any]:
     key=read_secret(provider,agent)
     if not key:
         raise ProviderFailure(provider,"No secure credential is configured.",False)
@@ -213,7 +274,23 @@ async def call_provider(provider: str, model: str, messages: list[dict[str,Any]]
                             parts.append({"functionCall":{"name":fn.get("name"),"args":args}})
                         contents.append({"role":"model","parts":parts})
                     else:
-                        contents.append({"role":"model" if role=="assistant" else "user","parts":[{"text":message.get("content","") or ""}]})
+                        raw_content=message.get("content","") or ""
+                        parts=[]
+                        if isinstance(raw_content,str):
+                            parts=[{"text":raw_content}]
+                        elif isinstance(raw_content,list):
+                            for item in raw_content:
+                                if not isinstance(item,dict): continue
+                                if item.get("type")=="text" and isinstance(item.get("text"),str):
+                                    parts.append({"text":item["text"]})
+                                elif item.get("type")=="image_url":
+                                    image_url=item.get("image_url",{}).get("url","") if isinstance(item.get("image_url"),dict) else ""
+                                    if isinstance(image_url,str) and image_url.startswith("data:") and ";base64," in image_url:
+                                        header,data=image_url.split(",",1)
+                                        mime=header[5:].split(";",1)[0]
+                                        if mime in {"image/png","image/jpeg","image/webp"}:
+                                            parts.append({"inlineData":{"mimeType":mime,"data":data}})
+                        contents.append({"role":"model" if role=="assistant" else "user","parts":parts})
                 body={"contents":contents,"generationConfig":{"maxOutputTokens":max_tokens}}
                 if system: body["systemInstruction"]={"parts":[{"text":system}]}
                 if tools:
@@ -234,7 +311,10 @@ async def call_provider(provider: str, model: str, messages: list[dict[str,Any]]
                 response=await client.post("https://generativelanguage.googleapis.com/v1beta/models/"+model+":generateContent",headers={"x-goog-api-key":key,"Content-Type":"application/json"},json=body)
                 if response.status_code>=400:
                     raise ProviderFailure(provider,"Provider request failed with HTTP "+str(response.status_code)+".",response.status_code in RETRYABLE)
-                data=response.json()
+                try:
+                    data=response.json()
+                except (ValueError,TypeError):
+                    raise ProviderFailure(provider,"The provider returned an unreadable response.",False)
                 parts=data.get("candidates",[{}])[0].get("content",{}).get("parts",[])
                 text="".join(p.get("text","") for p in parts)
                 calls=[]
@@ -253,21 +333,28 @@ async def call_provider(provider: str, model: str, messages: list[dict[str,Any]]
                 header=str(cfg.get("auth_header", "Authorization"))
                 prefix=str(cfg.get("auth_prefix", "Bearer"))
                 if not base: raise ProviderFailure(provider,"Custom provider is not configured.",False)
+                await ensure_safe_outbound_url(base,label="Custom provider base URL")
                 headers={header: (prefix+" " if prefix else "")+key, "Content-Type":"application/json"}
                 endpoint=base+"/chat/completions"
+                await ensure_safe_outbound_url(endpoint,resolve=False,label="Custom provider endpoint")
             else:
                 if provider not in PROVIDER_URLS:
                     raise ProviderFailure(provider,"Unsupported provider.",False)
                 headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"}
                 endpoint=PROVIDER_URLS[provider]
             request_body={"model":model,"messages":messages,"max_tokens":max_tokens}
+            if reasoning_effort in {"none","low","medium","high"}:
+                request_body["reasoning_effort"]=reasoning_effort
             if tools:
                 request_body["tools"]=tools
                 request_body["tool_choice"]=tool_choice or "auto"
             response=await client.post(endpoint,headers=headers,json=request_body)
             if response.status_code>=400:
                 raise ProviderFailure(provider,"Provider request failed with HTTP "+str(response.status_code)+".",response.status_code in RETRYABLE)
-            data=response.json()
+            try:
+                data=response.json()
+            except (ValueError,TypeError):
+                raise ProviderFailure(provider,"The provider returned an unreadable response.",False)
             choice=data.get("choices",[{}])[0]
             message=choice.get("message",{})
             text=message.get("content","")
