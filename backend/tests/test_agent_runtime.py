@@ -102,6 +102,9 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
             result=await run_agent('inspect','Inspect evidence',{'files':[]},{'inspect':{}},100)
         self.assertEqual(result['result']['summary'],'recovered')
         self.assertEqual(len(result['result']['issues']),1)
+        recovery_messages=invoke.await_args_list[3].args[1]
+        self.assertEqual(len(recovery_messages),2)
+        self.assertIn('candidate_issues',recovery_messages[1]['content'])
         self.assertIsNone(invoke.await_args_list[3].kwargs['tools'])
 
     async def test_laya_pause_closes_tools_and_forces_final_report(self):
@@ -120,6 +123,21 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['result']['inspection_status'],'needs_human')
         self.assertIsNone(invoke.await_args_list[3].kwargs['tools'])
         self.assertEqual([item['tool'] for item in result['trace']],['set_agent_plan','browser_probe','laya_checkpoint'])
+
+    async def test_inspect_preserves_final_report_when_scope_remains(self):
+        from smoke_test.agent_runtime import AgentTools
+        async def fake_probe(self,args):
+            self.browser_probes.append({'url':'https://example.org/','viewport':{'width':1280,'height':800},'actions':[]})
+            self.successful_tools.add('browser_probe')
+            return {'ok':True,'url':'https://example.org/','viewport':{'width':1280,'height':800}}
+        final=response(text='{"summary":"partial assessment","issues":[{"title":"Mobile overflow"}],"unverified":[],"scope_coverage":{"routes_discovered":2,"routes_tested":1,"routes_blocked":0,"routes_not_applicable":0,"components_discovered":0,"components_exercised":0,"components_blocked":0,"components_not_applicable":0,"state_transitions_tested":0,"viewport_combinations_tested":1,"remaining_gaps":["Contact route"]}}')
+        decision={'response':{'action':'continue_exploration','reason':'The contact route remains.'}}
+        with patch.object(AgentTools,'browser_probe',new=fake_probe), patch('smoke_test.orchestrator.request_decision',new=AsyncMock(return_value=decision)), patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan_response(),response([call('browser_probe',{'actions':[]},ident='2')]),response([call('laya_checkpoint',{'progress_summary':'Home checked','remaining_features':['Contact route']},ident='3')]),final])):
+            result=await run_agent('inspect','Inspect website',{'target':'https://example.org','source_scope':{'page_count':2}},{'inspect':{}},100)
+        self.assertEqual(result['result']['summary'],'partial assessment')
+        self.assertEqual(result['result']['inspection_status'],'needs_human')
+        self.assertEqual(result['result']['issues'][0]['title'],'Mobile overflow')
+        self.assertIn('Contact route',result['result']['unverified'][-1])
 
     async def test_agent_refuses_a_model_that_skips_tools(self):
         with patch('smoke_test.providers.invoke_agent',new=AsyncMock(return_value=response(text='{}'))):

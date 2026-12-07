@@ -443,12 +443,41 @@ async def run_agent(role: str, system: str, payload: dict[str, Any], route_map: 
                 final = parse_json(text)
             except (ValueError, json.JSONDecodeError) as exc:
                 if role == "inspect" and session.plan:
-                    recovery_messages=messages+[
-                        {"role":"assistant","content":text},
-                        {"role":"user","content":"Your final response was missing or invalid JSON. Do not use tools. Return exactly one valid JSON object matching the required Inspect contract, using only the browser and source evidence already collected. Preserve candidate issues as unconfirmed unless your final assessment validates them."}
+                    scope=payload.get("source_scope",{}) if isinstance(payload.get("source_scope"),dict) else {}
+                    compact_probes=[]
+                    for probe in session.browser_probes:
+                        compact_probes.append({
+                            "url":str(probe.get("url") or "")[:300],
+                            "title":str(probe.get("title") or "")[:160],
+                            "viewport":probe.get("viewport"),
+                            "layout":probe.get("layout"),
+                            "controls":probe.get("controls",[])[:12] if isinstance(probe.get("controls"),list) else [],
+                            "actions":probe.get("actions",[])[:12] if isinstance(probe.get("actions"),list) else [],
+                            "dialogs":probe.get("dialogs",[])[:4] if isinstance(probe.get("dialogs"),list) else [],
+                            "reason":str(probe.get("reason") or "")[:300],
+                        })
+                    compact_files=[]
+                    remaining_file_chars=10000
+                    for item in payload.get("files",[]) if isinstance(payload.get("files"),list) else []:
+                        if not isinstance(item,dict) or remaining_file_chars<=0: continue
+                        content=str(item.get("content") or "")[:min(1800,remaining_file_chars)]
+                        compact_files.append({"path":str(item.get("path") or "")[:240],"content":content})
+                        remaining_file_chars-=len(content)
+                    compact_evidence={
+                        "target":str(payload.get("target") or payload.get("local_origin") or "")[:400],
+                        "plan":session.plan,
+                        "source_scope":{"page_count":scope.get("page_count",0),"control_count":scope.get("control_count",0),"pages":scope.get("pages",[])[:12] if isinstance(scope.get("pages"),list) else [],"controls":scope.get("controls",[])[:30] if isinstance(scope.get("controls"),list) else []},
+                        "browser_probes":compact_probes,
+                        "candidate_issues":session.candidates,
+                        "source_files":compact_files,
+                        "malformed_final_excerpt":text[-3500:] if isinstance(text,str) else "",
+                    }
+                    recovery_messages=[
+                        messages[0],
+                        {"role":"user","content":"The prior final response was missing or invalid JSON. Use only this compact record of evidence already collected. Do not use tools. Return a concise, valid JSON object matching the Inspect contract: {summary,scope_coverage,tests_performed,issues,design_forks,unverified}. Keep candidate issues unconfirmed unless the supplied evidence supports them. Do not claim untested coverage.\n\n"+json.dumps(compact_evidence,ensure_ascii=False,default=str)[:30000]}
                     ]
                     try:
-                        recovered=await invoke_agent(role,recovery_messages,route_map,max_tokens,tools=None,tool_choice=None)
+                        recovered=await invoke_agent(role,recovery_messages,route_map,min(max_tokens,3500),tools=None,tool_choice=None)
                         last_provider,last_model=recovered.get("provider"),recovered.get("model")
                         for key in usage:
                             if isinstance((recovered.get("usage") or {}).get(key),int):
@@ -470,7 +499,11 @@ async def run_agent(role: str, system: str, payload: dict[str, Any], route_map: 
                 if session.browser_probes and session.laya_checkpointed_probes != len(session.browser_probes):
                     raise ProviderFailure(last_provider or "router", "The Inspect agent did not obtain Laya coordination approval for its latest browser evidence checkpoint.", False)
                 if session.laya_exploration_action in {"continue_exploration","recover_and_continue"} and session.laya_remaining_features:
-                    raise ProviderFailure(last_provider or "router", "Laya instructed the Inspect agent to continue because discovered features remain untested.", False)
+                    final["inspection_status"]="needs_human"
+                    unverified=final.get("unverified",[])
+                    if not isinstance(unverified,list): unverified=[str(unverified)] if unverified else []
+                    unverified.append("The tool-use budget ended while Laya still had discovered features queued for exploration: "+", ".join(str(item)[:100] for item in session.laya_remaining_features[:8]))
+                    final["unverified"]=unverified
             if role == "repair" and final.get("changes") and not session.proposals:
                 raise ProviderFailure(last_provider or "router", "The Repair agent returned edits without submitting them through its isolated-copy proposal tool.", False)
             if role == "repair" and session.proposals:
