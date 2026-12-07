@@ -1,6 +1,6 @@
 from __future__ import annotations
 import asyncio, importlib.util, ipaddress, json, os, re, shutil, socket, sqlite3, subprocess, uuid, zipfile
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from collections import deque
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -37,7 +37,15 @@ ALLOWED_ORIGINS = {
 }
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
-app = FastAPI(title="Smoke Test Local API", version=VERSION)
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    cleanup_expired_images()
+    with connect() as db:
+        db.execute("UPDATE runs SET status='failed', updated_at=?, summary='Inspection was interrupted by an application restart. Start a new run to retry.' WHERE status IN ('queued','running')", (now(),))
+    yield
+
+app = FastAPI(title="Smoke Test Local API", version=VERSION, lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 app.add_middleware(CORSMiddleware, allow_origins=sorted(ALLOWED_ORIGINS), allow_methods=["GET","POST","PUT","DELETE"], allow_headers=["Content-Type"])
 
@@ -342,13 +350,6 @@ class ProviderTest(BaseModel):
 
 class LocalProjectInput(BaseModel):
     path: str = Field(min_length=2, max_length=2048)
-
-@app.on_event("startup")
-async def startup() -> None:
-    init_db()
-    cleanup_expired_images()
-    with connect() as db:
-        db.execute("UPDATE runs SET status='failed', updated_at=?, summary='Inspection was interrupted by an application restart. Start a new run to retry.' WHERE status IN ('queued','running')", (now(),))
 
 @app.get("/api/health")
 async def health():
