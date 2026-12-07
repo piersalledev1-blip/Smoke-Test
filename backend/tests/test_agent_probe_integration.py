@@ -111,5 +111,30 @@ class AdaptiveBrowserProbeIntegrationTests(unittest.TestCase):
 
 
 
+    def test_low_contrast_fixture_reports_measured_visible_text_contrast(self):
+        benchmark_zip = ROOT / "test-fixtures" / "benchmark" / "packages" / "03-low-contrast.zip"
+        with tempfile.TemporaryDirectory() as directory:
+            with zipfile.ZipFile(benchmark_zip) as archive:
+                archive.extractall(directory)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=directory))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            env = os.environ.copy()
+            env["SMOKE_TEST_ALLOW_LOCALHOST"] = "1"
+            env["SMOKE_TEST_LOCAL_ORIGIN"] = origin
+            payload = {"target": origin + "/", "viewport": {"width": 1440, "height": 900}, "actions": [{"action": "inspect"}]}
+            try:
+                result = subprocess.run(["node", str(WORKER), json.dumps(payload)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=40, check=True)
+                report = json.loads(result.stdout)
+            finally:
+                server.shutdown()
+                server.server_close()
+        issues = report["layout"].get("contrast_issues", [])
+        self.assertTrue(issues)
+        self.assertTrue(any(issue["contrast_ratio"] < issue["required_ratio"] for issue in issues))
+
+
+
 if __name__ == "__main__":
     unittest.main()
