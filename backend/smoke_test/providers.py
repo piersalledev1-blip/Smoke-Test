@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing import Any
+import json
 import httpx
 import keyring
 
@@ -185,7 +186,7 @@ def read_secret(provider: str, agent: str="shared") -> str | None:
         return None
     return None
 
-async def call_provider(provider: str, model: str, messages: list[dict[str,str]], max_tokens: int=700, agent: str="shared") -> dict[str,Any]:
+async def call_provider(provider: str, model: str, messages: list[dict[str,Any]], max_tokens: int=700, agent: str="shared", tools: list[dict[str,Any]] | None=None, tool_choice: str | dict[str,Any] | None=None) -> dict[str,Any]:
     key=read_secret(provider,agent)
     if not key:
         raise ProviderFailure(provider,"No secure credential is configured.",False)
@@ -194,17 +195,55 @@ async def call_provider(provider: str, model: str, messages: list[dict[str,str]]
         try:
             if provider=="gemini":
                 system="\n".join(m["content"] for m in messages if m.get("role")=="system")
-                contents=[{"role":"model" if m.get("role")=="assistant" else "user","parts":[{"text":m.get("content","")}]} for m in messages if m.get("role")!="system"]
+                contents=[]
+                for message in messages:
+                    role=message.get("role")
+                    if role=="system": continue
+                    if role=="tool":
+                        try: tool_response=json.loads(message.get("content","{}"))
+                        except (ValueError,TypeError): tool_response={"result":message.get("content","")}
+                        contents.append({"role":"user","parts":[{"functionResponse":{"name":message.get("name","tool"),"response":tool_response}}]})
+                    elif role=="assistant" and message.get("tool_calls"):
+                        parts=[]
+                        if message.get("content"): parts.append({"text":message["content"]})
+                        for call in message["tool_calls"]:
+                            fn=call.get("function",{})
+                            try: args=json.loads(fn.get("arguments","{}"))
+                            except (ValueError,TypeError): args={}
+                            parts.append({"functionCall":{"name":fn.get("name"),"args":args}})
+                        contents.append({"role":"model","parts":parts})
+                    else:
+                        contents.append({"role":"model" if role=="assistant" else "user","parts":[{"text":message.get("content","") or ""}]})
                 body={"contents":contents,"generationConfig":{"maxOutputTokens":max_tokens}}
                 if system: body["systemInstruction"]={"parts":[{"text":system}]}
+                if tools:
+                    declarations=[]
+                    for tool in tools:
+                        fn=tool.get("function",{})
+                        schema=json.loads(json.dumps(fn.get("parameters",{"type":"object","properties":{}})))
+                        def gemini_schema(value):
+                            if isinstance(value,dict):
+                                value.pop("additionalProperties",None)
+                                for child in value.values(): gemini_schema(child)
+                            elif isinstance(value,list):
+                                for child in value: gemini_schema(child)
+                        gemini_schema(schema)
+                        declarations.append({"name":fn.get("name"),"description":fn.get("description",""),"parameters":schema})
+                    body["tools"]=[{"functionDeclarations":declarations}]
+                    body["toolConfig"]={"functionCallingConfig":{"mode":"ANY" if tool_choice=="required" else "AUTO"}}
                 response=await client.post("https://generativelanguage.googleapis.com/v1beta/models/"+model+":generateContent",headers={"x-goog-api-key":key,"Content-Type":"application/json"},json=body)
                 if response.status_code>=400:
-                    raise ProviderFailure(provider,"HTTP "+str(response.status_code)+": "+response.text[:400],response.status_code in RETRYABLE)
+                    raise ProviderFailure(provider,"Provider request failed with HTTP "+str(response.status_code)+".",response.status_code in RETRYABLE)
                 data=response.json()
                 parts=data.get("candidates",[{}])[0].get("content",{}).get("parts",[])
                 text="".join(p.get("text","") for p in parts)
+                calls=[]
+                for part in parts:
+                    fn=part.get("functionCall") if isinstance(part,dict) else None
+                    if isinstance(fn,dict) and isinstance(fn.get("name"),str):
+                        calls.append({"id":"gemini-"+str(len(calls)+1),"type":"function","function":{"name":fn["name"],"arguments":__import__("json").dumps(fn.get("args",{}))}})
                 usage=data.get("usageMetadata",{})
-                return {"text":text,"provider":provider,"model":model,"usage":{"input_tokens":usage.get("promptTokenCount"),"output_tokens":usage.get("candidatesTokenCount")}}
+                return {"text":text,"tool_calls":calls,"provider":provider,"model":model,"usage":{"input_tokens":usage.get("promptTokenCount"),"output_tokens":usage.get("candidatesTokenCount")}}
             if provider == "custom":
                 from .main import connect
                 with connect() as db:
@@ -221,22 +260,27 @@ async def call_provider(provider: str, model: str, messages: list[dict[str,str]]
                     raise ProviderFailure(provider,"Unsupported provider.",False)
                 headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"}
                 endpoint=PROVIDER_URLS[provider]
-            response=await client.post(endpoint,headers=headers,json={"model":model,"messages":messages,"max_tokens":max_tokens})
+            request_body={"model":model,"messages":messages,"max_tokens":max_tokens}
+            if tools:
+                request_body["tools"]=tools
+                request_body["tool_choice"]=tool_choice or "auto"
+            response=await client.post(endpoint,headers=headers,json=request_body)
             if response.status_code>=400:
-                raise ProviderFailure(provider,"HTTP "+str(response.status_code)+": "+response.text[:400],response.status_code in RETRYABLE)
+                raise ProviderFailure(provider,"Provider request failed with HTTP "+str(response.status_code)+".",response.status_code in RETRYABLE)
             data=response.json()
             choice=data.get("choices",[{}])[0]
-            text=choice.get("message",{}).get("content","")
+            message=choice.get("message",{})
+            text=message.get("content","")
             if isinstance(text,list):
                 text="".join(x.get("text","") for x in text if isinstance(x,dict))
             usage=data.get("usage",{})
-            return {"text":text,"provider":provider,"model":model,"usage":{"input_tokens":usage.get("prompt_tokens"),"output_tokens":usage.get("completion_tokens")}}
+            return {"text":text,"tool_calls":message.get("tool_calls",[]) or [],"provider":provider,"model":model,"usage":{"input_tokens":usage.get("prompt_tokens"),"output_tokens":usage.get("completion_tokens")}}
         except httpx.TimeoutException as exc:
-            raise ProviderFailure(provider,"Provider timed out: "+str(exc)[:200],True)
+            raise ProviderFailure(provider,"Provider request timed out.",True)
         except httpx.HTTPError as exc:
-            raise ProviderFailure(provider,"Provider connection failed: "+str(exc)[:200],True)
+            raise ProviderFailure(provider,"Provider connection failed.",True)
 
-async def invoke_agent(role: str, messages: list[dict[str,str]], routes: dict[str,Any], max_tokens: int=700) -> dict[str,Any]:
+async def invoke_agent(role: str, messages: list[dict[str,Any]], routes: dict[str,Any], max_tokens: int=700, tools: list[dict[str,Any]] | None=None, tool_choice: str | dict[str,Any] | None=None) -> dict[str,Any]:
     route=routes.get(role)
     if not route:
         raise ProviderFailure("router","No routing configuration exists for this agent.",False)
@@ -249,7 +293,10 @@ async def invoke_agent(role: str, messages: list[dict[str,str]], routes: dict[st
             attempts.append({"provider":provider,"status":"invalid_route"})
             continue
         try:
-            result=await call_provider(provider,model,messages,max_tokens,route.get("credential_agent",role))
+            if tools:
+                result=await call_provider(provider,model,messages,max_tokens,route.get("credential_agent",role),tools,tool_choice)
+            else:
+                result=await call_provider(provider,model,messages,max_tokens,route.get("credential_agent",role))
             result["agent"]=role
             result["fallbacks_used"]=len(attempts)
             result["attempts"]=attempts

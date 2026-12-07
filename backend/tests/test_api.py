@@ -16,6 +16,9 @@ class SmokeTestApiTests(unittest.TestCase):
         with connect() as db:
             catalogue=db.execute("SELECT value_json FROM settings WHERE key='provider_catalogues'").fetchone()
         self.original_catalogues=catalogue["value_json"] if catalogue else None
+        with connect() as db:
+            capabilities=db.execute("SELECT value_json FROM settings WHERE key='agent_capabilities'").fetchone()
+        self.original_capabilities=capabilities["value_json"] if capabilities else None
 
     def tearDown(self):
         # API tests share a laptop database; restore the exact saved route payload.
@@ -32,6 +35,10 @@ class SmokeTestApiTests(unittest.TestCase):
                 db.execute("DELETE FROM settings WHERE key='provider_catalogues'")
             else:
                 db.execute("INSERT INTO settings(key,value_json) VALUES('provider_catalogues',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(self.original_catalogues,))
+            if self.original_capabilities is None:
+                db.execute("DELETE FROM settings WHERE key='agent_capabilities'")
+            else:
+                db.execute("INSERT INTO settings(key,value_json) VALUES('agent_capabilities',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(self.original_capabilities,))
 
     def test_health_reports_real_capabilities(self):
         response=self.client.get("/api/health")
@@ -174,6 +181,7 @@ class SmokeTestApiTests(unittest.TestCase):
         memory=MemoryKeyring()
         result={"ok":True,"provider":"openrouter","model_count":3,"models":["models/a","models/b","models/c"],"message":"Provider connection verified."}
         routes=self.client.get("/api/settings").json()["agent_routes"]
+        routes["inspect"]["primary"]["provider"]="openrouter"
         routes["inspect"]["primary"]["model"]="models/selected-primary"
         self.client.put("/api/settings",json={"agent_routes":routes,"agent_mode":"multi"})
         with patch("smoke_test.main.keyring_module",return_value=memory), patch("smoke_test.providers.verify_provider_key",new=AsyncMock(return_value=result)):
@@ -244,6 +252,9 @@ class SmokeTestApiTests(unittest.TestCase):
             def get_password(self,service,user): return self.values.get((service,user))
             def delete_password(self,service,user): self.values.pop((service,user),None)
         memory=MemoryKeyring()
+        routes=self.client.get("/api/settings").json()["agent_routes"]
+        routes["inspect"]["primary"]["provider"]="openrouter"
+        self.client.put("/api/settings",json={"agent_routes":routes})
         with patch("smoke_test.main.keyring_module",return_value=memory), patch("smoke_test.providers.verify_provider_key",new=AsyncMock(return_value={"ok":True,"provider":"gemini","model_count":4,"models":[],"message":"wrong adapter"})):
             response=self.client.post("/api/providers/verify",json={"agent":"inspect","provider":"openrouter","api_key":"provider-binding-key"})
         self.assertEqual(response.status_code,502)
@@ -258,6 +269,9 @@ class SmokeTestApiTests(unittest.TestCase):
             def get_password(self,service,user): return self.values.get((service,user))
             def delete_password(self,service,user): self.values.pop((service,user),None)
         memory=MemoryKeyring()
+        routes=self.client.get("/api/settings").json()["agent_routes"]
+        routes["inspect"]["primary"]["provider"]="openrouter"
+        self.client.put("/api/settings",json={"agent_routes":routes})
         with patch("smoke_test.main.keyring_module",return_value=memory), patch("smoke_test.providers.verify_provider_key",new=AsyncMock(return_value={"ok":True,"provider":"openrouter","model_count":1,"models":["test/model"],"message":"verified"})):
             response=self.client.post("/api/providers/verify",json={"agent":"inspect","provider":"openrouter","api_key":"new-inspection-key-123"})
         self.assertEqual(response.status_code,200)
@@ -336,6 +350,38 @@ class SmokeTestApiTests(unittest.TestCase):
             response=self.client.post("/api/agents/inspect/invoke",json={"messages":[{"role":"user","content":"test"}]})
         self.assertEqual(response.status_code,502)
         self.assertIn("No configured provider",response.json()["detail"])
+
+
+    def test_agent_tool_verification_records_non_secret_capability(self):
+        from unittest.mock import AsyncMock
+        routes=self.client.get("/api/settings").json()["agent_routes"]
+        routes["inspect"]["primary"]={"provider":"nvidia","model":"unit/tool-capable-model"}
+        self.client.put("/api/settings",json={"agent_routes":routes})
+        tool_call={"id":"call-1","type":"function","function":{"name":"set_agent_plan","arguments":"{}"}}
+        with patch("smoke_test.main.get_key",return_value="internal-test-secret"), patch("smoke_test.providers.invoke_agent",new=AsyncMock(return_value={"tool_calls":[tool_call],"provider":"nvidia","model":"unit/tool-capable-model","usage":{"input_tokens":1,"output_tokens":1}})):
+            response=self.client.post("/api/agents/inspect/verify-tools")
+        self.assertEqual(response.status_code,200)
+        self.assertTrue(response.json()["tool_calling"])
+        settings=self.client.get("/api/settings").json()
+        capability=settings["agent_capabilities"]["inspect"]
+        self.assertEqual(capability["model"],"unit/tool-capable-model")
+        self.assertTrue(capability["tool_calling"])
+        self.assertNotIn("internal-test-secret",json.dumps(settings))
+
+    def test_preflight_requires_tool_calling_capability_for_each_agent(self):
+        from unittest.mock import AsyncMock
+        routes={role:{"primary":{"provider":"nvidia","model":"unit/tool-capable-model"},"backups":[]} for role in ("inspect","repair","verify")}
+        self.client.put("/api/settings",json={"agent_routes":routes,"agent_mode":"multi"})
+        with patch("smoke_test.main.get_key",return_value="present"), patch("smoke_test.main.keyring_module",return_value=None), patch("smoke_test.orchestrator.laya_status",new=AsyncMock(return_value={"enabled":True,"reason":"ready"})):
+            before=self.client.get("/api/settings/preflight").json()
+            self.assertFalse(before["ready"])
+            self.assertTrue(before["agents"]["inspect"]["tool_call_needs_check"])
+            with connect() as db:
+                capabilities={role:{"tool_calling":True,"provider":"nvidia","model":"unit/tool-capable-model"} for role in ("inspect","repair","verify")}
+                db.execute("INSERT INTO settings(key,value_json) VALUES('agent_capabilities',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(json.dumps(capabilities),))
+            after=self.client.get("/api/settings/preflight").json()
+        self.assertTrue(after["ready"])
+        self.assertTrue(all(x["tool_call_ready"] for x in after["agents"].values()))
 
     def test_route_update_allows_unconfigured_agents_while_setting_up_routes(self):
         routes=self.client.get("/api/settings").json()["agent_routes"]

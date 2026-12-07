@@ -454,22 +454,30 @@ async def coordinate_url_audit(run_id: str, report: dict[str,Any]) -> dict[str,A
     if missing:
         record_run_event(run_id,"agent_setup","Visual audit is complete; AI review needs Laya and Inspect ready.",{"missing_agents":missing})
         return {"status":"needs_setup","missing_agents":missing,"note":"Configure the Inspect model and API key, and start Laya's configured local model, to analyze the delivered code and coordinate the next step."}
-    from .providers import ProviderFailure, invoke_agent
-    def parse_agent_json(text: str) -> dict[str,Any]:
-        start,end=text.find("{"),text.rfind("}")
-        if start<0 or end<start: raise ValueError("Agent response did not contain the required JSON object.")
-        result=json.loads(text[start:end+1])
-        if not isinstance(result,dict): raise ValueError("Agent response must be a JSON object.")
-        return result
+    from .providers import ProviderFailure
+    from .agent_runtime import run_agent
     async def call(role: str, system: str, payload: dict[str,Any], token_limit: int) -> dict[str,Any]:
         try:
-            result=await invoke_agent(role,[{"role":"system","content":system},{"role":"user","content":json.dumps(payload)}],route_map,token_limit)
-            record_provider_usage(role,result["provider"],result["model"],"success",result.get("usage"))
-            return parse_agent_json(result["text"])
+            def agent_event(phase: str, details: dict[str,Any]) -> None:
+                record_run_event(run_id,phase,f"{role.title()} agent used {details.get('tool','a tool')}",details)
+            payload={**payload,"run_id":run_id,"target":report.get("target",report.get("final_url")),"source_scope":payload.get("source_scope",source_scope)}
+            outcome=await run_agent(role,system,payload,route_map,token_limit,on_event=agent_event)
+            record_provider_usage(role,outcome["provider"],outcome["model"],"success",outcome.get("usage"))
+            record_agent_capability(role,outcome["provider"],outcome["model"])
+            for checkpoint in outcome.get("laya_checkpoints",[]):
+                report.setdefault("laya_decisions",[]).append({"stage":"adaptive_exploration_checkpoint",**checkpoint})
+            report.setdefault("agent_activity",[]).append({"agent":role,"provider":outcome["provider"],"model":outcome["model"],"tool_steps":outcome["steps"],"plan":outcome["plan"],"tools":[x["tool"] for x in outcome["trace"]],"browser_probes":outcome.get("browser_probes",[]),"laya_checkpoints":outcome.get("laya_checkpoints",[])})
+            for probe in outcome.get("browser_probes",[]):
+                if probe.get("screenshot"):
+                    report.setdefault("screenshots",[]).append({"path":probe["screenshot"],"name":"Inspection agent · "+str(probe.get("title") or "browser probe"),"viewport":probe.get("viewport")})
+            return outcome["result"]
         except ProviderFailure as exc:
             entry=route_map.get(role,{}).get("primary",{})
             record_provider_usage(role,entry.get("provider","router"),entry.get("model","unknown"),"error",error=str(exc))
             raise
+    screen_map=report.get("screen_map",{}) if isinstance(report.get("screen_map"),dict) else {}
+    page_inventory=report.get("page_intelligence",{}) if isinstance(report.get("page_intelligence"),dict) else {}
+    source_scope={"pages":screen_map.get("screens",[]),"page_count":int(screen_map.get("discovered",screen_map.get("visited",0)) or 0),"controls":page_inventory.get("controls",[])[:500],"control_count":len(page_inventory.get("controls",[]) if isinstance(page_inventory.get("controls"),list) else []),"responsive_breakpoints":[x.get("width") for x in report.get("responsive",[]) if isinstance(x,dict)]}
     try:
         from .orchestrator import request_decision
         handoff=await request_decision(json.dumps({"stage":"agent_handoff", "agent":"inspect", "allowed_actions":["proceed", "stop"], "rule":"Authorize only the Inspect agent to review the supplied website evidence."}), "Choose proceed or stop for the Inspect agent. Return JSON with action and reason.")
@@ -479,6 +487,13 @@ async def coordinate_url_audit(run_id: str, report: dict[str,Any]) -> dict[str,A
         record_run_event(run_id,"inspect","Inspection agent reviewing delivered page code and confirmed visual/browser evidence.")
         inspection=await call("inspect","Act as a senior UI, UX, accessibility and functional QA engineer. Evaluate the supplied public HTML/CSS/JavaScript and real Playwright evidence, not assumptions. Cover visual hierarchy, alignment, spacing, typography, responsive behavior, navigation clarity, interaction feedback, discoverability, form labels and validation, keyboard/focus behavior, accessible names, modal/menu behavior, consistency and user-flow friction. Report only issues supported by observed browser evidence or exact source locations with a clear user impact. A timeout, slow response, missing network response, or click with no detected state change is NOT by itself a defect. Do not call something broken unless the control was actually visible, enabled, unobstructed, actioned, and its expected behavior was independently checked; distinguish inconclusive tests. Require reproduction steps, expected/actual behavior, evidence, severity, area (UI, UX, accessibility, or functional), and numeric confidence from 0 to 1. Never flag contact-form submission because it was deliberately not activated. Return JSON {summary,tests_performed,issues:[{title,severity,area,page,file_paths,reproduction_steps,expected,actual,evidence,confidence}],unverified}. Never claim access to private APIs or server-side source.",{"audit":report,"delivered_source":report.get("source_inspection",{})},5000)
         report["inspection_agent"]=inspection
+        report["scope_coverage"]=inspection.get("scope_coverage",{})
+        from .source_workflow import _coverage_complete
+        coverage_complete=_coverage_complete(inspection,source_scope)
+        if inspection.get("inspection_status") == "needs_human" or inspection.get("laya_checkpoint_action") in {"request_human","finish_with_gaps"} or not coverage_complete:
+            reason="Laya paused adaptive exploration or the discovered website scope still has undispositioned routes, components, viewport combinations, or coverage gaps."
+            record_run_event(run_id,"coverage_incomplete",reason,{"scope_coverage":report["scope_coverage"],"laya_action":inspection.get("laya_checkpoint_action")})
+            return {"status":"needs_human","inspection":inspection,"laya":{"action":"needs_human","reason":reason},"repair_available":False}
         # Only promote AI findings with reproducible steps, evidence, and strong confidence.
         ai_findings=[]
         for item in inspection.get("issues",[]) if isinstance(inspection.get("issues",[]),list) else []:
@@ -532,7 +547,7 @@ async def inspect_website(run_id: str, target: str, mode: str = "visual", detect
             env["NODE_PATH"] = str(module_path.parent) + (os.pathsep + env["NODE_PATH"] if env.get("NODE_PATH") else "")
             process = await asyncio.create_subprocess_exec(
                 shutil.which("node") or "node", str(worker),
-                json.dumps({"target":target,"evidence_dir":str(evidence_dir),"capture_dir":str(capture_dir),"mode":mode,"detect_scheme":detect_scheme}),
+                json.dumps({"target":target,"evidence_dir":str(evidence_dir),"capture_dir":str(capture_dir),"mode":mode,"detect_scheme":detect_scheme,"capture_only":True}),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 cwd=str(ROOT.parent), env=env
             )
@@ -578,7 +593,9 @@ async def inspect_website(run_id: str, target: str, mode: str = "visual", detect
             record_run_event(run_id,"complete","Playwright run completed",{"screens":report.get("screen_map",{}).get("visited",1),"findings":len(findings)})
             if report["repair_available"]:
                 record_run_event(run_id,"repair_available","A local copy is ready. Choose Fix UI issues to start the reviewed repair cycle.",{"path":copy["path"],"confirmed_findings":len(findings)})
-            save_run(run_id, status="completed", summary="Inspection completed. "+str(len(findings))+" finding(s) recorded.", findings_count=len(findings), report_json=json.dumps(report))
+            workflow_blocked=report["agent_workflow"].get("status") == "needs_human"
+            final_summary=("Inspection paused: adaptive scope needs human review. " if workflow_blocked else "Inspection completed. ")+str(len(findings))+" finding(s) recorded."
+            save_run(run_id, status="blocked" if workflow_blocked else "completed", summary=final_summary, findings_count=len(findings), report_json=json.dumps(report))
         except Exception as exc:
             stored=get_run(run_id) or {};report=stored.get("report") if isinstance(stored.get("report"),dict) else {}
             attempts=int(report.get("laya_recovery_attempts",0));recovery={"action":"unavailable","reason":"Laya is offline; no automatic retry was approved."}
@@ -730,13 +747,19 @@ async def get_settings():
     with connect() as db:
         custom_row=db.execute("SELECT value_json FROM settings WHERE key='custom_provider'").fetchone()
     custom_provider=json.loads(custom_row["value_json"]) if custom_row else {"name":"","base_url":"","models_url":"","auth_header":"Authorization","auth_prefix":"Bearer"}
-    return {"agent_routes":routes,"agent_mode":get_agent_mode(),"configured_credentials":configured,"secure_store_available":kr is not None,"custom_provider":custom_provider}
+    with connect() as db:
+        capability_row=db.execute("SELECT value_json FROM settings WHERE key='agent_capabilities'").fetchone()
+    capabilities=json.loads(capability_row["value_json"]) if capability_row else {}
+    return {"agent_routes":routes,"agent_mode":get_agent_mode(),"configured_credentials":configured,"secure_store_available":kr is not None,"custom_provider":custom_provider,"agent_capabilities":capabilities}
 
 @app.get("/api/settings/preflight")
 async def settings_preflight():
     from .orchestrator import laya_status
     laya=await laya_status()
     route_map=get_effective_agent_routes()
+    with connect() as db:
+        capability_row=db.execute("SELECT value_json FROM settings WHERE key='agent_capabilities'").fetchone()
+    capabilities=json.loads(capability_row["value_json"]) if capability_row else {}
     agents={}
     for role in ("inspect", "repair", "verify"):
         route=route_map.get(role, {})
@@ -755,8 +778,11 @@ async def settings_preflight():
                 if any(kr.get_password("smoke-test",username) for username in usernames):
                     credential_saved=True
                     break
-        agents[role]={"model_configured":model_ready,"credential_configured":credential_ready,"credential_needs_verification":credential_saved and not credential_ready,"ready":agent_route_ready(role)}
-    return {"secure_store_available":keyring_module() is not None,"laya":laya,"agents":agents,"ready":bool(laya.get("enabled")) and all(item["ready"] for item in agents.values())}
+        capability=capabilities.get(role,{})
+        tool_call_ready=any(capability.get("tool_calling") is True and capability.get("provider")==item.get("provider") and capability.get("model")==item.get("model") for item in entries)
+        route_ready=agent_route_ready(role)
+        agents[role]={"model_configured":model_ready,"credential_configured":credential_ready,"credential_needs_verification":credential_saved and not credential_ready,"tool_call_ready":tool_call_ready,"tool_call_needs_check":route_ready and not tool_call_ready,"ready":route_ready and tool_call_ready}
+    return {"secure_store_available":keyring_module() is not None,"agent_runtime":{"available":True,"kind":"adaptive_tool_calling_agent_loop","planning":True,"bounded_steps":40,"browser_probe_batches":14,"laya_checkpoints":True,"scope_inventory":True},"laya":laya,"agents":agents,"ready":bool(laya.get("enabled")) and all(item["ready"] for item in agents.values())}
 
 @app.put("/api/settings")
 async def put_settings(payload: dict[str,Any]):
@@ -885,6 +911,14 @@ class AgentInvoke(BaseModel):
     messages: list[dict[str, str]] = Field(min_length=1, max_length=40)
     max_tokens: int = Field(default=700, ge=1, le=4096)
 
+def record_agent_capability(agent: str, provider: str, model: str) -> None:
+    """Persist a non-secret capability only after the agent actually used its tools."""
+    with connect() as db:
+        row=db.execute("SELECT value_json FROM settings WHERE key='agent_capabilities'").fetchone()
+        capabilities=json.loads(row["value_json"]) if row else {}
+        capabilities[agent]={"tool_calling":True,"provider":provider,"model":model,"checked_at":now(),"verified_by":"successful_agent_tool_loop"}
+        db.execute("INSERT INTO settings(key,value_json) VALUES('agent_capabilities',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(json.dumps(capabilities),))
+
 def record_provider_usage(agent: str, provider: str, model: str, status: str, usage: dict[str,Any] | None=None, error: str | None=None) -> None:
     usage=usage or {}
     with connect() as db:
@@ -926,16 +960,54 @@ async def invoke_agent_endpoint(role: str, payload: AgentInvoke):
             raise HTTPException(409,"Laya did not authorize this agent handoff.")
     except LayaUnavailable as exc:
         raise HTTPException(503,"Laya is mandatory and unavailable: "+str(exc)[:240])
-    from .providers import invoke_agent, ProviderFailure
-    routes=get_agent_routes()
+    from .providers import ProviderFailure
+    from .agent_runtime import run_agent
+    routes=get_effective_agent_routes()
     try:
-        result=await invoke_agent(role,payload.messages,routes,payload.max_tokens)
-        record_provider_usage(role,result["provider"],result["model"],"success",result.get("usage"))
-        return result
+        system="\n".join(x.get("content","") for x in payload.messages if x.get("role")=="system") or "You are the Smoke Test "+role+" specialist agent."
+        user="\n\n".join(x.get("content","") for x in payload.messages if x.get("role")!="system")
+        outcome=await run_agent(role,system,{"stage":"direct_agent_task","task":user,"summary":user},routes,payload.max_tokens)
+        record_provider_usage(role,outcome["provider"],outcome["model"],"success",outcome.get("usage"))
+        record_agent_capability(role,outcome["provider"],outcome["model"])
+        return {"agent":role,"result":outcome["result"],"activity":{"steps":outcome["steps"],"tools":outcome["trace"]},"provider":outcome["provider"],"model":outcome["model"],"usage":outcome["usage"]}
     except ProviderFailure as exc:
         primary=routes.get(role,{}).get("primary",{})
         record_provider_usage(role,primary.get("provider","router"),primary.get("model","unknown"),"error",error=str(exc))
         raise HTTPException(502,str(exc)[:1500])
+
+@app.post("/api/agents/{role}/verify-tools")
+async def verify_agent_tools(role: str):
+    if role not in ("inspect","repair","verify"):
+        raise HTTPException(404,"Unknown specialist agent.")
+    route=get_effective_agent_routes().get(role,{})
+    entries=[route.get("primary",{}),*(route.get("backups",[]) or [])]
+    if not any(item.get("model") and get_key(item.get("provider",""),route.get("credential_agent",role)) for item in entries):
+        raise HTTPException(409,"Save a model route and a provider-verified credential before checking agent tools.")
+    tools=[{"type":"function","function":{"name":"set_agent_plan","description":"Create a short execution plan for this specialist task.","parameters":{"type":"object","properties":{"objective":{"type":"string"},"steps":{"type":"array","items":{"type":"string"}}},"required":["objective","steps"]}}}]
+    from .providers import invoke_agent,ProviderFailure
+    messages=[{"role":"system","content":"You are checking whether this selected model can operate as a software agent. Call the supplied set_agent_plan function exactly once. Do not answer in plain text."},{"role":"user","content":"Plan to inspect a small website safely."}]
+    try:
+        result=None
+        for attempt in range(3):
+            result=await invoke_agent(role,messages,{role:route},220,tools=tools,tool_choice="required")
+            calls=result.get("tool_calls") or []
+            if calls and calls[0].get("function",{}).get("name")=="set_agent_plan":
+                break
+            messages.append({"role":"assistant","content":result.get("text") or ""})
+            messages.append({"role":"user","content":"You must call the supplied set_agent_plan function now. Do not return a plain-text answer."})
+        else:
+            raise HTTPException(422,"This model did not return the required tool call after three attempts. Choose a model that supports function calling.")
+        with connect() as db:
+            row=db.execute("SELECT value_json FROM settings WHERE key='agent_capabilities'").fetchone()
+            capabilities=json.loads(row["value_json"]) if row else {}
+            capabilities[role]={"tool_calling":True,"provider":result["provider"],"model":result["model"],"checked_at":now()}
+            db.execute("INSERT INTO settings(key,value_json) VALUES('agent_capabilities',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(json.dumps(capabilities),))
+        record_provider_usage(role,result["provider"],result["model"],"success",result.get("usage"))
+        return {"verified":True,"agent":role,"provider":result["provider"],"model":result["model"],"tool_calling":True,"message":"Agent tool calling verified. This model can follow the software agent's tool-use loop."}
+    except ProviderFailure as exc:
+        primary=route.get("primary",{})
+        record_provider_usage(role,primary.get("provider","router"),primary.get("model","unknown"),"error",error=str(exc))
+        raise HTTPException(502,"Agent tool-capability check failed: "+str(exc)[:400])
 
 @app.get("/api/orchestrator/status")
 async def orchestrator_status():

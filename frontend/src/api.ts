@@ -31,6 +31,7 @@ export const api={
  preflight:()=>request<any>("/settings/preflight"),
  saveSettings:(data:unknown)=>request<any>("/settings",{method:"PUT",body:JSON.stringify(data)}),
  verifyKey:(agent:string,provider:string,apiKey:string)=>request<any>("/providers/verify",{method:"POST",body:JSON.stringify({agent,provider,api_key:apiKey})}),
+ verifyAgentTools:(agent:string)=>request<any>("/agents/"+agent+"/verify-tools",{method:"POST"}),
  saveKey:(agent:string,provider:string,apiKey:string)=>request<any>("/settings/keys",{method:"POST",body:JSON.stringify({agent,provider,api_key:apiKey})}),
  deleteKey:(agent:string,provider:string)=>request<any>("/settings/keys/"+agent+"/"+provider,{method:"DELETE"}),
  testProvider:(agent:string,provider:string,model:string)=>request<any>("/providers/test",{method:"POST",body:JSON.stringify({agent,provider,model})})

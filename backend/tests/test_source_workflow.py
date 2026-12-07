@@ -41,3 +41,27 @@ class LayaDecisionTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScopeCompletionGateTests(unittest.TestCase):
+    def test_coverage_requires_all_discovered_routes_and_components_dispositioned(self):
+        from smoke_test.source_workflow import _coverage_complete
+        scope = {"page_count": 2, "control_count": 4}
+        inspection = {"scope_coverage": {
+            "routes_discovered": 2, "routes_tested": 2, "routes_blocked": 0, "routes_not_applicable": 0,
+            "components_discovered": 4, "components_exercised": 3, "components_blocked": 1, "components_not_applicable": 0,
+            "state_transitions_tested": 3, "viewport_combinations_tested": 4, "remaining_gaps": []
+        }}
+        self.assertTrue(_coverage_complete(inspection, scope))
+        inspection["scope_coverage"]["components_blocked"] = 0
+        self.assertFalse(_coverage_complete(inspection, scope))
+
+    def test_coverage_rejects_remaining_gaps_and_missing_viewport_checks(self):
+        from smoke_test.source_workflow import _coverage_complete
+        scope = {"page_count": 1, "control_count": 0}
+        coverage = {"routes_discovered": 1, "routes_tested": 1, "components_discovered": 0,
+                    "components_exercised": 0, "viewport_combinations_tested": 1, "remaining_gaps": ["contact dialog"]}
+        self.assertFalse(_coverage_complete({"scope_coverage": coverage}, scope))
+        coverage["remaining_gaps"] = []
+        coverage["viewport_combinations_tested"] = 0
+        self.assertFalse(_coverage_complete({"scope_coverage": coverage}, scope))
