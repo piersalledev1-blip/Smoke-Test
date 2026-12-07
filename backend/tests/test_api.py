@@ -6,9 +6,19 @@ import io, json, tempfile, unittest, zipfile
 from pathlib import Path
 from unittest.mock import patch
 from fastapi.testclient import TestClient
-from smoke_test.main import app, NewRun, WORKSPACES, connect
+from smoke_test.main import app, NewRun, WORKSPACES, connect, normalize_ai_findings
 
 class SmokeTestApiTests(unittest.TestCase):
+    def test_normalize_ai_findings_accepts_numbered_string_steps(self):
+        findings=normalize_ai_findings([{"title":"Mobile overflow","severity":"high","area":"layout","page":"http://localhost/","reproduction_steps":"1. Open at 375px. 2. Observe horizontal overflow.","expected":"Content fits","actual":"Content overflows","evidence":"Document width is 744px at a 375px viewport.","confidence":0.95}])
+        self.assertEqual(len(findings),1)
+        self.assertEqual(findings[0]["steps"],["1. Open at 375px.","2. Observe horizontal overflow."])
+        self.assertTrue(findings[0]["confirmed"])
+
+    def test_normalize_ai_findings_rejects_weak_or_unsupported_items(self):
+        findings=normalize_ai_findings([{"title":"Weak","reproduction_steps":"1. Click","evidence":"Observed","confidence":0.5},{"title":"No evidence","reproduction_steps":["Step"],"evidence":" ","confidence":0.9}])
+        self.assertEqual(findings,[])
+
     def setUp(self):
         self.client=TestClient(app)
         with connect() as db:

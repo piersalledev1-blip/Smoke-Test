@@ -174,9 +174,12 @@ class AgentTools:
         if len(self.browser_probes) <= self.laya_checkpointed_probes:
             return {"error":"A new browser evidence batch is required before Laya can review a checkpoint."}
         from .orchestrator import request_decision
-        choices=["continue_exploration", "recover_and_continue", "finish_with_gaps", "request_human"]
         remaining=args.get("remaining_features", [])
         if not isinstance(remaining,list): return {"error":"remaining_features must be a list of discovered scope items."}
+        can_finish=len(self.browser_probes)>=MAX_BROWSER_PROBES or not remaining
+        choices=["continue_exploration", "recover_and_continue"]
+        if can_finish:
+            choices.extend(["finish_with_gaps", "request_human"])
         latest=self.browser_probes[-1]
         raw_scope=self.payload.get("source_scope", {})
         scope_summary={"page_count":raw_scope.get("page_count",0),"control_count":raw_scope.get("control_count",0)} if isinstance(raw_scope,dict) else {}
@@ -188,7 +191,7 @@ class AgentTools:
         for item in latest.get("actions",[])[:2]:
             if isinstance(item,dict): actions.append(str(item.get("action") or "action")+":"+str(item.get("result") or item.get("target") or "")[:45])
         latest_summary={"url":str(latest.get("url") or "")[:120],"title":str(latest.get("title") or "")[:80],"viewport":latest.get("viewport"),"actions":actions,"controls":controls,"dialogs":[str(x)[:60] for x in latest.get("dialogs",[])[:1]],"layout":{"horizontalOverflow":raw_layout.get("horizontalOverflow")},"ok":latest.get("ok"),"reason":str(latest.get("reason") or "")[:80]}
-        state={"stage":"adaptive_exploration_checkpoint","agent":"inspect","allowed_actions":choices,"progress_summary":str(args.get("progress_summary", ""))[:180],"remaining_features":[str(x)[:55] for x in remaining[:4]],"source_scope":scope_summary,"probe_count":len(self.browser_probes),"latest_probe":latest_summary,"rule":"Choose continue_exploration if safe tests remain; recover_and_continue after a failed action; finish_with_gaps only when budget is exhausted; request_human only when human judgement is necessary."}
+        state={"stage":"adaptive_exploration_checkpoint","agent":"inspect","allowed_actions":choices,"progress_summary":str(args.get("progress_summary", ""))[:180],"remaining_features":[str(x)[:55] for x in remaining[:4]],"source_scope":scope_summary,"probe_count":len(self.browser_probes),"latest_probe":latest_summary,"rule":"Choose continue_exploration if safe tests remain; recover_and_continue after a failed action; finish_with_gaps is available only when the probe budget is exhausted or no discovered scope remains; request_human is available only after the probe budget is exhausted or no discovered scope remains, and only when human judgement is still necessary."}
         state_text=json.dumps(state,ensure_ascii=False)
         if len(state_text)>1600:
             state["latest_probe"]={"url":latest_summary["url"],"title":latest_summary["title"],"ok":latest_summary["ok"]}
@@ -314,8 +317,14 @@ class AgentTools:
                 return {"accepted": False, "reason": "Evidence and reproducible steps are required."}
             if not 0 <= float(item.get("confidence", -1)) <= 1:
                 return {"accepted": False, "reason": "Confidence must be between 0 and 1."}
-            if item.get("file_path") and item["file_path"] not in self.source:
-                return {"accepted": False, "reason": "The source path is not in the supplied inventory."}
+            file_path=item.get("file_path")
+            if file_path and file_path not in self.source:
+                basename=Path(str(file_path)).name
+                aliases=[key for key in self.source if Path(key).name==basename]
+                if len(aliases)==1:
+                    item["file_path"]=aliases[0]
+                else:
+                    return {"accepted": False, "reason": "The source path is not uniquely present in the supplied inventory."}
             self.candidates.append(item)
             self.successful_tools.add(name)
             return {"accepted": True, "candidate_number": len(self.candidates), "status": "unconfirmed_candidate"}
@@ -391,20 +400,67 @@ async def run_agent(role: str, system: str, payload: dict[str, Any], route_map: 
     force_final = False
     usage = {"input_tokens": 0, "output_tokens": 0}
     last_provider = last_model = None
+
+    def partial_inspection(reason: str) -> dict[str, Any]:
+        probes=session.browser_probes
+        scope=payload.get("source_scope",{}) if isinstance(payload.get("source_scope"),dict) else {}
+        page_count=max(0,int(scope.get("page_count",0) or 0))
+        control_count=max(0,int(scope.get("control_count",0) or 0))
+        tested_routes={str(probe.get("url") or "").split("#",1)[0] for probe in probes if probe.get("url")}
+        tested_viewports={(str(probe.get("url") or "").split("#",1)[0],json.dumps(probe.get("viewport"),sort_keys=True)) for probe in probes if probe.get("url") and probe.get("viewport") is not None}
+        partial={
+            "summary":"Inspect preserved its browser evidence and unconfirmed candidates, but could not return a valid final assessment.",
+            "scope_coverage":{"routes_discovered":page_count,"routes_tested":min(page_count,len(tested_routes)),"routes_blocked":0,"routes_not_applicable":0,"components_discovered":control_count,"components_exercised":0,"components_blocked":0,"components_not_applicable":0,"state_transitions_tested":0,"viewport_combinations_tested":len(tested_viewports),"coverage_notes":[f"The agent captured {len(probes)} browser probe(s) across {len(tested_routes)} distinct URL(s); component and state coverage was not returned."],"remaining_gaps":["The Inspect agent did not return a valid final assessment; candidate findings remain unconfirmed."]},
+            "tests_performed":[],"issues":[],"candidate_issues":session.candidates,"design_forks":[],"unverified":[reason[:500]],
+            "inspection_status":"needs_human","laya_checkpoint_action":session.laya_exploration_action,"laya_checkpoints":session.laya_checkpoints,
+            "provider_error":reason[:500]
+        }
+        if on_event:
+            on_event("inspect_partial",{"agent":"inspect","probes":len(probes),"candidates":len(session.candidates),"reason":reason[:300]})
+        return {"result":partial,"trace":trace,"plan":session.plan,"browser_probes":probes,"laya_checkpoints":session.laya_checkpoints,"provider":last_provider,"model":last_model,"usage":usage,"steps":len(trace)}
+
     for step in range(MAX_STEPS):
         active_tools=None if force_final else ([tools[0]] if step == 0 else tools)
-        result = await invoke_agent(role, messages, route_map, max_tokens, tools=active_tools, tool_choice=None if force_final else ("required" if step == 0 else "auto"))
+        try:
+            result = await invoke_agent(role, messages, route_map, max_tokens, tools=active_tools, tool_choice=None if force_final else ("required" if step == 0 else "auto"))
+        except ProviderFailure as exc:
+            if role != "inspect" or not session.plan:
+                raise
+            return partial_inspection(str(exc))
         last_provider, last_model = result.get("provider"), result.get("model")
         for key in usage:
             if isinstance((result.get("usage") or {}).get(key), int):
                 usage[key] += result["usage"][key]
         calls = result.get("tool_calls") or []
         if not calls:
-            text = result.get("text", "")
+            text = result.get("text")
+            if not isinstance(text,str):
+                text=""
             if not trace:
                 raise ProviderFailure(last_provider or "router", "The configured model did not use the agent tools; choose a tool-capable model.", False)
             from .source_workflow import parse_json
-            final = parse_json(text)
+            try:
+                final = parse_json(text)
+            except (ValueError, json.JSONDecodeError) as exc:
+                if role == "inspect" and session.plan:
+                    recovery_messages=messages+[
+                        {"role":"assistant","content":text},
+                        {"role":"user","content":"Your final response was missing or invalid JSON. Do not use tools. Return exactly one valid JSON object matching the required Inspect contract, using only the browser and source evidence already collected. Preserve candidate issues as unconfirmed unless your final assessment validates them."}
+                    ]
+                    try:
+                        recovered=await invoke_agent(role,recovery_messages,route_map,max_tokens,tools=None,tool_choice=None)
+                        last_provider,last_model=recovered.get("provider"),recovered.get("model")
+                        for key in usage:
+                            if isinstance((recovered.get("usage") or {}).get(key),int):
+                                usage[key]+=recovered["usage"][key]
+                        recovered_text=recovered.get("text")
+                        if not isinstance(recovered_text,str) or recovered.get("tool_calls"):
+                            raise ValueError("The final JSON recovery response was empty or attempted another tool call.")
+                        final=parse_json(recovered_text)
+                    except Exception as recovery_error:
+                        return partial_inspection("Inspect returned invalid final JSON: "+type(exc).__name__+": "+str(exc)[:240]+"; JSON-only recovery failed: "+type(recovery_error).__name__+": "+str(recovery_error)[:240])
+                else:
+                    raise
             if not session.plan:
                 raise ProviderFailure(last_provider or "router", "The agent did not create an execution plan.", False)
             if role == "inspect":
@@ -472,6 +528,8 @@ async def run_agent(role: str, system: str, payload: dict[str, Any], route_map: 
                 else:
                     seen_calls.add(signature)
                     output = await session.execute_tool(str(name), args)
+                    if role=="inspect" and name=="laya_checkpoint" and session.laya_exploration_action in {"finish_with_gaps","request_human"}:
+                        force_final=True
             except Exception as exc:
                 output = {"error": "Tool execution rejected: " + type(exc).__name__ + ": " + str(exc)[:240]}
             trace_item = {"step": step + 1, "tool": str(name), "status": "ok" if "error" not in output and output.get("accepted", True) else "rejected"}

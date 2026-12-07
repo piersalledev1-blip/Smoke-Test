@@ -44,6 +44,13 @@ class AgentToolPermissionTests(unittest.TestCase):
         self.assertIn('awaiting_independent_review',good['status'])
         self.assertEqual(tools.source['index.html'],'<main>old</main>')
 
+    def test_inspect_candidate_accepts_unique_source_basename(self):
+        tools=AgentTools('inspect',{'files':[{'path':'assets/styles.css','content':'body{}'}]})
+        tools.execute('set_agent_plan',{'objective':'Inspect evidence','steps':['Read source','Record candidate']})
+        result=tools.execute('record_candidate_finding',{'title':'Responsive overflow','severity':'high','area':'UI','file_path':'styles.css','reproduction_steps':['Resize to 320px'],'expected':'No horizontal scrolling','actual':'The page overflows','evidence':'The rendered document is wider than the viewport','confidence':0.9})
+        self.assertTrue(result['accepted'])
+        self.assertEqual(tools.candidates[0]['file_path'],'assets/styles.css')
+
     def test_inspect_tool_rejects_findings_without_reproduction_evidence(self):
         tools=AgentTools('inspect',{})
         tools.execute('set_agent_plan',{'objective':'Inspect evidence','steps':['Read evidence','Validate issues']})
@@ -76,6 +83,43 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(invoke.await_args_list[0].kwargs['tool_choice'],'required')
         self.assertEqual([x['function']['name'] for x in invoke.await_args_list[0].kwargs['tools']],['set_agent_plan'])
         self.assertEqual(invoke.await_args_list[1].kwargs['tool_choice'],'auto')
+
+    async def test_invalid_final_json_preserves_candidates_as_unconfirmed(self):
+        candidate={'title':'Responsive overflow','severity':'high','area':'UI','file_path':'styles.css','reproduction_steps':['Resize to 320px'],'expected':'No horizontal scrolling','actual':'The page overflows','evidence':'The rendered document is wider than the viewport','confidence':0.9}
+        plan=plan_response()
+        record=response([call('record_candidate_finding',candidate,ident='2')])
+        malformed=response(text=r'{"summary":"bad\q"}')
+        with patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan,record,malformed,malformed])):
+            result=await run_agent('inspect','Inspect evidence',{'files':[{'path':'assets/styles.css','content':'body{}'}]}, {'inspect':{}},100)
+        self.assertEqual(result['result']['inspection_status'],'needs_human')
+        self.assertEqual(result['result']['issues'],[])
+        self.assertEqual(len(result['result']['candidate_issues']),1)
+        self.assertEqual(result['result']['candidate_issues'][0]['file_path'],'assets/styles.css')
+
+    async def test_empty_final_response_preserves_unconfirmed_candidates(self):
+        candidate={'title':'Responsive overflow','severity':'high','area':'UI','reproduction_steps':['Resize to 320px'],'expected':'No horizontal scrolling','actual':'The page overflows','evidence':'The rendered document is wider than the viewport','confidence':0.9}
+        with patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan_response(),response([call('record_candidate_finding',candidate,ident='2')]),response(text=None),response(text='{\"summary\":\"recovered\",\"issues\":[]}')])) as invoke:
+            result=await run_agent('inspect','Inspect evidence',{'files':[]},{'inspect':{}},100)
+        self.assertEqual(result['result']['summary'],'recovered')
+        self.assertEqual(len(result['result']['issues']),1)
+        self.assertIsNone(invoke.await_args_list[3].kwargs['tools'])
+
+    async def test_laya_pause_closes_tools_and_forces_final_report(self):
+        from smoke_test.agent_runtime import AgentTools
+        async def fake_probe(self,args):
+            self.browser_probes.append({'url':'https://example.org/','viewport':{'width':1280,'height':800},'actions':[]})
+            self.successful_tools.add('browser_probe')
+            return {'ok':True,'url':'https://example.org/','viewport':{'width':1280,'height':800}}
+        plan=plan_response()
+        probe=response([call('browser_probe',{'viewport':{'width':1280,'height':800},'actions':[]},ident='2')])
+        checkpoint=response([call('laya_checkpoint',{'progress_summary':'All discovered routes checked','remaining_features':[]},ident='3')])
+        final=response(text='{"summary":"paused with gaps","issues":[],"scope_coverage":{"routes_discovered":1,"routes_tested":1,"routes_blocked":0,"routes_not_applicable":0,"components_discovered":0,"components_exercised":0,"components_blocked":0,"components_not_applicable":0,"state_transitions_tested":0,"viewport_combinations_tested":1,"remaining_gaps":["Contact route"]}}')
+        decision={'response':{'action':'request_human','reason':'Human review is required.'}}
+        with patch.object(AgentTools,'browser_probe',new=fake_probe), patch('smoke_test.orchestrator.request_decision',new=AsyncMock(return_value=decision)), patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan,probe,checkpoint,final])) as invoke:
+            result=await run_agent('inspect','Inspect website',{'target':'https://example.org','source_scope':{'page_count':1}},{'inspect':{}},100)
+        self.assertEqual(result['result']['inspection_status'],'needs_human')
+        self.assertIsNone(invoke.await_args_list[3].kwargs['tools'])
+        self.assertEqual([item['tool'] for item in result['trace']],['set_agent_plan','browser_probe','laya_checkpoint'])
 
     async def test_agent_refuses_a_model_that_skips_tools(self):
         with patch('smoke_test.providers.invoke_agent',new=AsyncMock(return_value=response(text='{}'))):
@@ -163,9 +207,12 @@ class AdaptiveBrowserToolTests(unittest.IsolatedAsyncioTestCase):
         tools = AgentTools("inspect", {"target": "https://example.org", "source_scope": {"page_count": 2}})
         tools.execute("set_agent_plan", {"objective": "Explore website scope", "steps": ["Inspect routes", "Test interactive states"]})
         tools.browser_probes.append({"url": "https://example.org", "actions": [{"action": "inspect"}]})
-        with patch("smoke_test.orchestrator.request_decision", new=AsyncMock(return_value={"response": {"action": "continue_exploration", "reason": "Two routes remain."}})):
+        with patch("smoke_test.orchestrator.request_decision", new=AsyncMock(return_value={"response": {"action": "continue_exploration", "reason": "Two routes remain."}})) as decision:
             result = await tools.laya_checkpoint({"progress_summary": "One route inspected.", "remaining_features": ["Contact route"]})
         self.assertEqual(result["decision"]["action"], "continue_exploration")
+        sent_state=json.loads(decision.await_args.args[0])
+        self.assertNotIn("finish_with_gaps",sent_state["allowed_actions"])
+        self.assertNotIn("request_human",sent_state["allowed_actions"])
         self.assertEqual(tools.laya_checkpointed_probes, 1)
         self.assertEqual(tools.laya_exploration_action, "continue_exploration")
 

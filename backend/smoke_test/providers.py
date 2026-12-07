@@ -389,7 +389,8 @@ async def invoke_agent(role: str, messages: list[dict[str,Any]], routes: dict[st
             result["attempts"]=attempts
             return result
         except ProviderFailure as exc:
-            attempts.append({"provider":provider,"model":model,"status":"failed","reason":str(exc)[:250]})
-            if not exc.retryable:
-                continue
+            attempts.append({"provider":provider,"model":model,"status":"failed","retryable":exc.retryable,"reason":str(exc)[:250]})
+            # This loop performs route failover, not a retry of the same route.
+            # A backup may use another provider and another verified credential,
+            # so try it even when this provider's failure is not retryable.
     raise ProviderFailure("router","No configured provider completed the request. Attempts: "+str(attempts)[:1200],False)

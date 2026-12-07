@@ -16,6 +16,17 @@ class ProviderRouterTests(unittest.TestCase):
         self.assertEqual(result["attempts"][0]["status"],"failed")
         self.assertEqual(result["usage"]["output_tokens"],4)
 
+    def test_uses_different_provider_backup_after_non_retryable_primary_failure(self):
+        async def fake_call(provider, model, messages, max_tokens, agent):
+            if provider == "openrouter":
+                raise ProviderFailure(provider, "simulated rejected key", False)
+            return {"text":"backup", "provider":provider, "model":model, "usage":{}}
+        routes={"inspect":{"primary":{"provider":"openrouter","model":"primary-model"},"backups":[{"provider":"nvidia","model":"backup-model"}]}}
+        with patch("smoke_test.providers.call_provider", side_effect=fake_call):
+            result=asyncio.run(invoke_agent("inspect",[{"role":"user","content":"test"}],routes,120))
+        self.assertEqual(result["provider"],"nvidia")
+        self.assertEqual(result["attempts"][0]["retryable"],False)
+
     def test_fails_closed_when_no_route_is_configured(self):
         with self.assertRaises(ProviderFailure):
             asyncio.run(invoke_agent("inspect",[{"role":"user","content":"test"}],{}))
