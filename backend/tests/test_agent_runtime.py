@@ -143,6 +143,26 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['result']['issues'],[])
         self.assertEqual(result['result']['candidate_issues'][0]['title'],'Low contrast text')
 
+    async def test_hidden_tools_are_rejected_until_laya_checkpoint_completes(self):
+        from smoke_test.agent_runtime import AgentTools
+        async def fake_probe(self,args):
+            self.browser_probes.append({'url':'https://example.org/','viewport':{'width':375,'height':812},'visible_controls':[],'actions':[]})
+            self.successful_tools.add('browser_probe')
+            return {'ok':True,'url':'https://example.org/','viewport':{'width':375,'height':812}}
+        candidate={'title':'Mobile overflow','severity':'high','area':'layout','reproduction_steps':['Resize to 375px'],'expected':'Content fits','actual':'Horizontal overflow occurs','evidence':'Document exceeds viewport width','confidence':0.9}
+        checkpoint=call('laya_checkpoint',{'progress_summary':'Mobile viewport checked','remaining_features':[]},ident='5')
+        final=response(text='{"summary":"finished","issues":[]}')
+        decision={'response':{'action':'continue_exploration','reason':'The probe was reviewed.'}}
+        with patch.object(AgentTools,'browser_probe',new=fake_probe), patch('smoke_test.orchestrator.request_decision',new=AsyncMock(return_value=decision)), patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan_response(),response([call('record_candidate_finding',candidate,ident='2')]),response([call('browser_probe',{'actions':[]},ident='3')]),response([call('record_candidate_finding',{**candidate,'title':'Uncheckpointed duplicate'},ident='4')]),response([checkpoint]),final])) as invoke:
+            result=await run_agent('inspect','Inspect website',{'target':'https://example.org','source_scope':{'page_count':1}},{'inspect':{}},100)
+        self.assertEqual([item['function']['name'] for item in invoke.await_args_list[3].kwargs['tools']],['laya_checkpoint'])
+        self.assertEqual([item['function']['name'] for item in invoke.await_args_list[4].kwargs['tools']],['laya_checkpoint'])
+        self.assertEqual(invoke.await_args_list[4].kwargs['tool_choice'],'required')
+        self.assertNotIn('laya_checkpoint',[item['function']['name'] for item in invoke.await_args_list[5].kwargs['tools']])
+        self.assertEqual(result['result']['issues'][0]['title'],'Mobile overflow')
+        rejected=[item for item in result['trace'] if item['tool']=='record_candidate_finding' and item['status']=='rejected']
+        self.assertEqual(len(rejected),1)
+
     async def test_laya_pause_closes_tools_and_forces_final_report(self):
         from smoke_test.agent_runtime import AgentTools
         async def fake_probe(self,args):
@@ -185,9 +205,11 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
             return {'ok':True,'url':'https://example.org/','viewport':{'width':1280,'height':800}}
         final=response(text='{"summary":"partial assessment","issues":[{"title":"Mobile overflow"}],"unverified":[],"scope_coverage":{"routes_discovered":2,"routes_tested":1,"routes_blocked":0,"routes_not_applicable":0,"components_discovered":0,"components_exercised":0,"components_blocked":0,"components_not_applicable":0,"state_transitions_tested":0,"viewport_combinations_tested":1,"remaining_gaps":["Contact route"]}}')
         decision={'response':{'action':'continue_exploration','reason':'The contact route remains.'}}
-        with patch.object(AgentTools,'browser_probe',new=fake_probe), patch('smoke_test.orchestrator.request_decision',new=AsyncMock(return_value=decision)), patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan_response(),response([call('browser_probe',{'actions':[]},ident='2')]),response([call('laya_checkpoint',{'progress_summary':'Home checked','remaining_features':['Contact route']},ident='3')]),final])):
+        with patch.object(AgentTools,'browser_probe',new=fake_probe), patch('smoke_test.orchestrator.request_decision',new=AsyncMock(return_value=decision)), patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan_response(),response([call('browser_probe',{'actions':[]},ident='2')]),response([call('laya_checkpoint',{'progress_summary':'Home checked','remaining_features':['Contact route']},ident='3')]),final])) as invoke:
             result=await run_agent('inspect','Inspect website',{'target':'https://example.org','source_scope':{'page_count':2}},{'inspect':{}},100)
         self.assertEqual(result['result']['summary'],'partial assessment')
+        exposed=[item['function']['name'] for item in invoke.await_args_list[3].kwargs['tools']]
+        self.assertNotIn('laya_checkpoint',exposed)
         self.assertEqual(result['result']['inspection_status'],'needs_human')
         self.assertEqual(result['result']['issues'][0]['title'],'Mobile overflow')
         self.assertIn('Contact route',result['result']['unverified'][-1])
@@ -224,6 +246,17 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         tool_results=[m["content"] for m in invoke.await_args_list[2].args[1] if m.get("role")=="tool" and m.get("name")=="get_task_context"]
         self.assertEqual(len(tool_results),2)
         self.assertEqual(tool_results[0],tool_results[1])
+
+    async def test_repeated_evidence_reads_close_the_loop(self):
+        plan=plan_response()
+        reads=response([call('get_browser_evidence',{'section':section},ident=str(i)) for i,section in enumerate(['all','pages','findings','responsive','interactions'],start=2)])
+        late=response([call('get_task_context',ident='7')])
+        final=response(text='{"summary":"summarized once evidence reads were capped","issues":[]}')
+        with patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan,reads,late,final])) as invoke:
+            result=await run_agent('inspect','Inspect evidence',{'stage':'test'},{'inspect':{}},100)
+        self.assertEqual(result['result']['summary'],'summarized once evidence reads were capped')
+        self.assertEqual(invoke.await_args_list[2].kwargs['tools'],None)
+        self.assertTrue(any('Repeated evidence reads are closed' in str(m.get('content','')) for m in invoke.await_args_list[2].args[1]))
 
     async def test_tool_calls_are_not_executed_once_the_loop_is_closed(self):
         plan=plan_response()

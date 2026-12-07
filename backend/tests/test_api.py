@@ -20,6 +20,30 @@ class SmokeTestApiTests(unittest.TestCase):
         findings=normalize_ai_findings([{**common,"title":"Mobile menu does not open"},{**common,"title":"Menu fails to reveal links on mobile"}])
         self.assertEqual(len(findings),1)
 
+    def test_normalize_ai_findings_deduplicates_reworded_responsive_overflow(self):
+        common={"severity":"medium","area":"UX","page":"http://localhost/","expected":"Cards should fit without horizontal scrolling.","evidence":"At 375px and 480px the browser reports horizontal overflow; CSS shows .cards{min-width:520px}.","confidence":0.95}
+        items=[
+            {**common,"title":"Horizontal overflow on narrow viewports below 520px","reproduction_steps":["Resize to 375px"],"actual":"Horizontal overflow occurs; the Build article is offscreen"},
+            {**common,"title":"Horizontal overflow on mobile/narrow viewports","reproduction_steps":["Resize to 375px or 480px","Observe scrollbar"],"actual":"Horizontal overflow occurs; the Build article is offscreen"},
+            {**common,"title":"Horizontal overflow on narrow viewports due to cards min-width","reproduction_steps":"1. Resize to 375px. 2. Observe cards clipped.","actual":"Horizontal overflow occurs; the Build article and cards are offscreen"},
+        ]
+        self.assertEqual(len(normalize_ai_findings(items)),1)
+
+    def test_normalize_ai_findings_merges_responsive_overflow_paraphrases(self):
+        items=[
+            {"title":"Horizontal overflow on narrow viewports","area":"UI","page":"http://localhost/","reproduction_steps":["Resize to 375px"],"expected":"Cards should wrap without horizontal overflow","actual":"Cards overflow horizontally creating horizontal scrollbar; document width 552px at 375px viewport","evidence":"offscreen cards at 375px","confidence":0.95},
+            {"title":"Cards min-width prevents wrapping on mobile","area":"UI","page":"http://localhost/","reproduction_steps":["Resize to 375px","Observe cards do not wrap"],"expected":"Cards should wrap fluidly at mobile widths","actual":"Cards overflow horizontally because .cards has min-width:520px preventing wrap","evidence":"CSS .cards{min-width:520px}; browser reports overflow at 375px","confidence":0.95},
+        ]
+        self.assertEqual(len(normalize_ai_findings(items)),1)
+
+    def test_normalize_ai_findings_rejects_valid_wrapping_label_and_working_anchor(self):
+        common={"severity":"medium","area":"accessibility","page":"https://example.com/","reproduction_steps":["Inspect the contact form"],"confidence":0.95}
+        items=[
+            {**common,"title":"Label-input accessibility association missing","expected":"The email label should be associated with its input","actual":"No for/id pair is present","evidence":"HTML: <label>Email <input type=\"email\"></label>"},
+            {**common,"title":"Contact link navigation to #contact section","area":"functional","expected":"Contact section should scroll into view","actual":"The Contact heading is visible and navigation works via native anchor behavior","evidence":"Clicking #contact leaves the Contact heading visible"},
+        ]
+        self.assertEqual(normalize_ai_findings(items),[])
+
     def test_normalize_ai_findings_rejects_weak_or_unsupported_items(self):
         findings=normalize_ai_findings([{"title":"Weak","reproduction_steps":"1. Click","evidence":"Observed","confidence":0.5},{"title":"No evidence","reproduction_steps":["Step"],"evidence":" ","confidence":0.9}])
         self.assertEqual(findings,[])

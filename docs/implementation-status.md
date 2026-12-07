@@ -20,7 +20,7 @@
 
 - The 10-site benchmark is present for offline evaluation. The Summit Travel mobile-menu case was detected with 0.95 confidence and browser/source evidence; the agent run still needs full coverage disposition.
 - Frontend TypeScript + Vite production build passes.
-- Backend unittest suite: 123 tests passing, including provider fallback, bounded JSON payloads, coverage normalization, malformed settings, shared credentials, and browser interaction evidence.
+- Backend unittest suite: 129 tests passing, including provider fallback, bounded JSON payloads, coverage normalization, malformed settings, shared credentials, and browser interaction evidence.
 - Playwright browser run against https://example.com completed and produced a structured report and screenshot.
 - Playwright UI checks passed for desktop and 390px mobile viewport; no horizontal overflow and no browser console/page errors.
 - Visual/background mode integration passed against https://example.com: visual reported visible_browser=true, background reported visible_browser=false, and both produced 15 screenshots each, including desktop/mobile scroll-position evidence.

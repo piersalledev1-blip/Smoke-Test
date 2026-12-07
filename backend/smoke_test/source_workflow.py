@@ -4,6 +4,7 @@ import asyncio
 import difflib
 import json
 import mimetypes
+import re
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 from typing import Any
@@ -93,6 +94,18 @@ def _count_disposition(value: Any) -> int:
     return 0
 
 
+def _is_no_gap_note(value: Any) -> bool:
+    text=str(value or "").strip().lower()
+    first_sentence=re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0]
+    if text in {"", "none", "no", "n/a", "null", "[]", "no remaining gaps", "no gaps"}:
+        return True
+    if text.startswith(("no further gap", "no remaining gap", "no gaps")):
+        return True
+    if re.match(r"^none beyond (the )?(known|identified|reported) .*(issue|defect|finding)", text):
+        return True
+    return bool(re.match(r"^no (further|additional) (routes?|states?|features?|scope items?)\b.*\b(to test|to explore|remain|within current scope|in scope)", first_sentence))
+
+
 def normalize_scope_coverage(value: Any) -> dict[str, Any]:
     """Normalize common model count/list/prose variants into the report schema."""
     raw = value if isinstance(value, dict) else {}
@@ -101,17 +114,12 @@ def normalize_scope_coverage(value: Any) -> dict[str, Any]:
     if gaps is None:
         gaps = []
     elif isinstance(gaps, str):
-        gap_text=gaps.strip()
-        normalized_gap=gap_text.lower()
-        if normalized_gap in {"", "none", "no", "n/a", "null", "[]", "no remaining gaps", "no gaps"} or normalized_gap.startswith(("no further gap", "no remaining gap", "no gaps")):
-            gaps=[]
-        else:
-            gaps=[gap_text]
+        gaps = [] if _is_no_gap_note(gaps) else [gaps.strip()]
     elif isinstance(gaps, (tuple, set)):
         gaps = list(gaps)
     elif not isinstance(gaps, list):
         gaps = [f"Coverage returned an unsupported remaining_gaps value ({type(gaps).__name__})."]
-    coverage["remaining_gaps"] = [str(item).strip() for item in gaps if str(item).strip()]
+    coverage["remaining_gaps"] = [str(item).strip() for item in gaps if str(item).strip() and not _is_no_gap_note(item)]
     notes = raw.get("coverage_notes", [])
     if isinstance(notes, str):
         notes = [notes] if notes.strip() else []

@@ -498,7 +498,9 @@ async def run_agent(role: str, system: str, payload: dict[str, Any], route_map: 
             active_tools = [tool for tool in tools if tool["function"]["name"] == "laya_checkpoint"]
             tool_choice = "required"
         else:
-            active_tools, tool_choice = tools, "auto"
+            active_tools = [tool for tool in tools if role != "inspect" or tool["function"]["name"] != "laya_checkpoint"]
+            tool_choice = "auto"
+        allowed_tool_names = {item["function"]["name"] for item in active_tools or []}
         try:
             result = await invoke_agent(role, messages, route_map, max_tokens, tools=active_tools, tool_choice=tool_choice)
         except ProviderFailure as exc:
@@ -623,6 +625,28 @@ async def run_agent(role: str, system: str, payload: dict[str, Any], route_map: 
                     on_event("tool_call", {"agent": role, **trace_item})
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "name": str(name), "content": _json(output)})
                 continue
+            if name not in allowed_tool_names:
+                output = {"error": "This tool is not available at the current agent step. Use only the tools offered for this step."}
+                trace_item = {"step": step + 1, "tool": str(name), "status": "rejected"}
+                trace.append(trace_item)
+                if on_event:
+                    on_event("tool_call", {"agent": role, **trace_item, "tool_error": output["error"]})
+                messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "name": str(name), "content": _json(output)})
+                continue
+            if name in idempotent_reads:
+                consecutive_read_count = consecutive_read_count + 1 if name == consecutive_read_tool else 1
+                consecutive_read_tool = str(name)
+                if consecutive_read_count > 4:
+                    force_final = True
+                    output = {"error": "Repeated evidence reads are closed for this task. Synthesize the evidence already returned and provide the final JSON."}
+                    trace_item = {"step": step + 1, "tool": str(name), "status": "rejected"}
+                    trace.append(trace_item)
+                    if on_event:
+                        on_event("tool_call", {"agent": role, **trace_item, "tool_error": output["error"]})
+                    messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "name": str(name), "content": _json(output)})
+                    continue
+            else:
+                consecutive_read_tool, consecutive_read_count = None, 0
             try:
                 args = json.loads(fn.get("arguments", "{}")) if isinstance(fn.get("arguments", "{}"), str) else fn.get("arguments", {})
                 if not isinstance(args, dict):

@@ -93,3 +93,13 @@ class ScopeCompletionGateTests(unittest.TestCase):
         self.assertTrue(_coverage_complete({"scope_coverage": raw}, {"page_count": 2, "control_count": 1}))
         raw["remaining_gaps"] = "Keyboard behavior still needs review."
         self.assertFalse(_coverage_complete({"scope_coverage": raw}, {"page_count": 2, "control_count": 1}))
+
+
+class ScopeGapPhraseTests(unittest.TestCase):
+    def test_no_gap_explanations_are_not_mistaken_for_unfinished_scope(self):
+        coverage={"routes_discovered":1,"routes_tested":1,"components_discovered":0,"components_exercised":0,"state_transitions_tested":0,"viewport_combinations_tested":5,"remaining_gaps":["None beyond the known overflow issue at narrow widths."]}
+        self.assertEqual(normalize_scope_coverage(coverage)["remaining_gaps"],[])
+        coverage["remaining_gaps"]=["No further routes or states to test within current scope. Contrast defects need styling changes."]
+        self.assertEqual(normalize_scope_coverage(coverage)["remaining_gaps"],[])
+        coverage["remaining_gaps"]=["The settings dialog still needs keyboard review."]
+        self.assertEqual(normalize_scope_coverage(coverage)["remaining_gaps"],["The settings dialog still needs keyboard review."])
