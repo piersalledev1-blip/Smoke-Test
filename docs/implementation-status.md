@@ -18,8 +18,9 @@
 
 ## Local verification completed
 
+- The 10-site benchmark is present for offline evaluation. The Summit Travel mobile-menu case was detected with 0.95 confidence and browser/source evidence; the agent run still needs full coverage disposition.
 - Frontend TypeScript + Vite production build passes.
-- Backend unittest suite: 15 tests passing, including provider fallback, per-agent key isolation, upload traversal checks and truthful quota reporting.
+- Backend unittest suite: 121 tests passing, including provider fallback, bounded JSON payloads, coverage normalization, malformed settings, shared credentials, and browser interaction evidence.
 - Playwright browser run against https://example.com completed and produced a structured report and screenshot.
 - Playwright UI checks passed for desktop and 390px mobile viewport; no horizontal overflow and no browser console/page errors.
 - Visual/background mode integration passed against https://example.com: visual reported visible_browser=true, background reported visible_browser=false, and both produced 15 screenshots each, including desktop/mobile scroll-position evidence.
@@ -37,7 +38,7 @@
 - Screenshot capture is implemented, but vision-model interpretation of screenshots is not yet connected. The current visual inspector uses DOM/control state and recorded screenshots. The worker blocks form submissions and all non-GET/HEAD/OPTIONS requests during tests; this may limit sites that use POST for read-only API/GraphQL queries.
 - Source-code repair and independent verification require a hardened sandbox worker; the current upload path intentionally does not execute untrusted project code.
 - Android emulator/Appium is not installed or validated.
-- GitHub repository creation and push are deferred as requested.
+- Smoke Test is tracked on GitHub `main`; the latest validated fixes are being prepared for the next push.
 
 No provider connection, repair, Android run, or packaged desktop build is marked successful without runtime evidence.
 

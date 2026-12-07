@@ -2,11 +2,11 @@ try:
     import testenv  # noqa: F401  (isolates the suite from the live data directory)
 except ModuleNotFoundError:  # ``python -m unittest tests.<module>``
     from . import testenv  # noqa: F401
-import io, json, tempfile, unittest, zipfile
+import io, json, tempfile, unittest, zipfile, copy
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
-from smoke_test.main import app, NewRun, WORKSPACES, connect, normalize_ai_findings
+from smoke_test.main import app, NewRun, WORKSPACES, connect, normalize_ai_findings, _normalize_agent_routes, _route_has_credential, create_run
 
 class SmokeTestApiTests(unittest.TestCase):
     def test_normalize_ai_findings_accepts_numbered_string_steps(self):
@@ -14,6 +14,11 @@ class SmokeTestApiTests(unittest.TestCase):
         self.assertEqual(len(findings),1)
         self.assertEqual(findings[0]["steps"],["1. Open at 375px.","2. Observe horizontal overflow."])
         self.assertTrue(findings[0]["confirmed"])
+
+    def test_normalize_ai_findings_deduplicates_same_issue_with_different_titles(self):
+        common={"severity":"high","area":"functional","page":"https://example.com/","reproduction_steps":["Click menu","Links remain hidden"],"expected":"Navigation links appear.","actual":"Navigation links remain hidden.","evidence":"No visible links were added.","confidence":0.95}
+        findings=normalize_ai_findings([{**common,"title":"Mobile menu does not open"},{**common,"title":"Menu fails to reveal links on mobile"}])
+        self.assertEqual(len(findings),1)
 
     def test_normalize_ai_findings_rejects_weak_or_unsupported_items(self):
         findings=normalize_ai_findings([{"title":"Weak","reproduction_steps":"1. Click","evidence":"Observed","confidence":0.5},{"title":"No evidence","reproduction_steps":["Step"],"evidence":" ","confidence":0.9}])
@@ -148,6 +153,39 @@ class SmokeTestApiTests(unittest.TestCase):
         self.assertIsNone(body["quota_remaining"])
         self.assertIsNone(body["estimated_cost"])
         self.assertIn("not yet available",body["quota_note"])
+
+    def test_malformed_provider_backups_return_422_instead_of_500(self):
+        base=self.client.get("/api/settings").json()["agent_routes"]
+        for malformed in ("oops", None, 4, {}):
+            routes=copy.deepcopy(base)
+            routes["inspect"]["backups"]=malformed
+            response=self.client.put("/api/settings",json={"agent_routes":routes})
+            self.assertEqual(response.status_code,422,repr(malformed)+":"+response.text)
+
+    def test_shared_inspect_credential_satisfies_single_mode_verify_route(self):
+        route={"credential_agent":"inspect","primary":{"provider":"openrouter","model":"compatible-model"}}
+        with patch("smoke_test.main.get_key",side_effect=lambda provider,agent: "configured" if agent=="inspect" else ""):
+            self.assertTrue(_route_has_credential(route,"verify"))
+
+    def test_url_run_preflights_verify_and_laya_before_creating_run(self):
+        from fastapi import HTTPException
+        async def scenario():
+            with patch("smoke_test.main.validate_public_url",new=AsyncMock()), patch("smoke_test.main.require_autonomy",new=AsyncMock()) as autonomy, patch("smoke_test.orchestrator.laya_status",new=AsyncMock(return_value={"enabled":False})):
+                with self.assertRaises(HTTPException) as raised:
+                    await create_run(NewRun.model_validate({"input_type":"url","target":"https://example.com"}))
+            self.assertEqual(raised.exception.status_code,503)
+            self.assertEqual(autonomy.await_args.args[0],("inspect","verify"))
+        import asyncio
+        asyncio.run(scenario())
+
+    def test_malformed_provider_entries_return_422(self):
+        valid={role:{"primary":{"provider":"openrouter","model":"valid-model"}} for role in ("inspect","repair","verify")}
+        for route_value in (None, "oops", [], 2):
+            malformed=copy.deepcopy(valid)
+            malformed["repair"]=route_value
+            with self.assertRaises(Exception) as raised:
+                _normalize_agent_routes(malformed)
+            self.assertEqual(getattr(raised.exception,"status_code",None),422)
 
     def test_settings_never_returns_secret_values(self):
         response=self.client.get("/api/settings")

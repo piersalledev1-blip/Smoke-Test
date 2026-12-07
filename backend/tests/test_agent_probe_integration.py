@@ -3,7 +3,9 @@ import os
 import shutil
 import subprocess
 import threading
+import tempfile
 import unittest
+import zipfile
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -64,6 +66,49 @@ class AdaptiveBrowserProbeIntegrationTests(unittest.TestCase):
         enter_attempt = next(x for x in report["actions"] if x["action"] == "press")
         self.assertEqual(enter_attempt["status"], "performed")
         self.assertTrue(report["url"].endswith("/contact.html"))
+
+
+    def test_mobile_menu_click_reports_state_change_without_visible_navigation(self):
+        benchmark_zip = ROOT / "test-fixtures" / "benchmark" / "packages" / "07-mobile-menu.zip"
+        with tempfile.TemporaryDirectory() as directory:
+            with zipfile.ZipFile(benchmark_zip) as archive:
+                archive.extractall(directory)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=directory))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            env = os.environ.copy()
+            env["SMOKE_TEST_ALLOW_LOCALHOST"] = "1"
+            env["SMOKE_TEST_LOCAL_ORIGIN"] = origin
+            payload = {
+                "target": origin + "/",
+                "viewport": {"width": 1280, "height": 800},
+                "actions": [
+                    {"action": "resize", "width": 375, "height": 812},
+                    {"action": "click", "selector": "#menu"},
+                ],
+            }
+            try:
+                result = subprocess.run(
+                    ["node", str(WORKER), json.dumps(payload)],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=40,
+                    check=True,
+                )
+                report = json.loads(result.stdout)
+            finally:
+                server.shutdown()
+                server.server_close()
+        click = next(x for x in report["actions"] if x["action"] == "click")
+        effect = click["visible_effect"]
+        self.assertEqual(effect["target_before"]["expanded"], "false")
+        self.assertEqual(effect["target_after"]["expanded"], "true")
+        self.assertEqual(effect["visible_link_count_after"], effect["visible_link_count_before"])
+        self.assertEqual(effect["visible_controls_added"], [])
+
 
 
 if __name__ == "__main__":

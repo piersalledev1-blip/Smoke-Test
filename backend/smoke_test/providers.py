@@ -16,10 +16,11 @@ PROVIDER_URLS = {
 RETRYABLE = {408, 425, 429, 500, 502, 503, 504}
 
 class ProviderFailure(Exception):
-    def __init__(self, provider: str, message: str, retryable: bool=True):
+    def __init__(self, provider: str, message: str, retryable: bool=True, attempts: list[dict[str, Any]] | None=None):
         super().__init__(message)
         self.provider=provider
         self.retryable=retryable
+        self.attempts=attempts or []
 
 
 BLOCKED_METADATA_HOSTS = {"metadata", "metadata.google.internal", "instance-data"}
@@ -393,4 +394,4 @@ async def invoke_agent(role: str, messages: list[dict[str,Any]], routes: dict[st
             # This loop performs route failover, not a retry of the same route.
             # A backup may use another provider and another verified credential,
             # so try it even when this provider's failure is not retryable.
-    raise ProviderFailure("router","No configured provider completed the request. Attempts: "+str(attempts)[:1200],False)
+    raise ProviderFailure("router","No configured provider completed the request. Attempts: "+str(attempts)[:1200],False,attempts=attempts)

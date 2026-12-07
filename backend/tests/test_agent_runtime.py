@@ -6,7 +6,7 @@ import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from smoke_test.agent_runtime import AgentTools, run_agent, tool_definitions
+from smoke_test.agent_runtime import AgentTools, MAX_TOOL_OUTPUT, _bounded_json, _json, run_agent, tool_definitions
 from smoke_test.providers import ProviderFailure
 
 
@@ -70,6 +70,25 @@ class AgentToolPermissionTests(unittest.TestCase):
         self.assertTrue(result['approved'])
 
 
+class BoundedJsonTests(unittest.IsolatedAsyncioTestCase):
+    def test_large_tool_result_remains_valid_json_within_budget(self):
+        encoded = _json({"report": {"evidence": "x" * 105917}})
+        self.assertLessEqual(len(encoded), MAX_TOOL_OUTPUT)
+        decoded = json.loads(encoded)
+        self.assertIsInstance(decoded["report"]["evidence"], str)
+        self.assertIn("truncated", decoded["report"]["evidence"])
+
+    async def test_large_initial_payload_is_compacted_without_invalid_json(self):
+        payload = {"stage": "test", "files": [{"path": f"file-{i}.css", "content": "x" * 30000} for i in range(8)]}
+        with patch("smoke_test.providers.invoke_agent", new=AsyncMock(side_effect=[plan_response(), response([call("get_task_context", ident="2")]), response(text='{"summary":"ok","issues":[]}')])) as invoke:
+            await run_agent("inspect", "Inspect evidence", payload, {"inspect": {}}, 100)
+        first_user_message = invoke.await_args_list[0].args[1][1]["content"]
+        self.assertLessEqual(len(first_user_message), 150000)
+        decoded = json.loads(first_user_message)
+        self.assertEqual(decoded["stage"], payload["stage"])
+        self.assertEqual(len(decoded["files"]), 8)
+
+
 class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_agent_plans_then_uses_tools_and_observes_results(self):
         plan=plan_response()
@@ -124,6 +143,23 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(invoke.await_args_list[3].kwargs['tools'])
         self.assertEqual([item['tool'] for item in result['trace']],['set_agent_plan','browser_probe','laya_checkpoint'])
 
+    async def test_duplicate_probe_before_checkpoint_requires_laya_review(self):
+        from smoke_test.agent_runtime import AgentTools
+        async def fake_probe(self,args):
+            self.browser_probes.append({'url':'https://example.org/','viewport':{'width':375,'height':812},'visible_controls':[],'actions':[]})
+            self.successful_tools.add('browser_probe')
+            return {'ok':True,'url':'https://example.org/','viewport':{'width':375,'height':812}}
+        repeated_probe=call('browser_probe',{'viewport':{'width':375,'height':812},'actions':[]},ident='2')
+        checkpoint=call('laya_checkpoint',{'progress_summary':'Latest mobile menu evidence captured','remaining_features':[]},ident='3')
+        final=response(text='{"summary":"Mobile menu inspected","issues":[],"scope_coverage":{"routes_discovered":1,"routes_tested":1,"routes_blocked":0,"routes_not_applicable":0,"components_discovered":0,"components_exercised":0,"components_blocked":0,"components_not_applicable":0,"state_transitions_tested":0,"viewport_combinations_tested":1,"remaining_gaps":["The run was stopped after a checkpoint."]}}')
+        decision={'response':{'action':'finish_with_gaps','reason':'No additional scope was provided.'}}
+        with patch.object(AgentTools,'browser_probe',new=fake_probe), patch('smoke_test.orchestrator.request_decision',new=AsyncMock(return_value=decision)), patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan_response(),response([repeated_probe]),response([repeated_probe]),response([checkpoint]),final])) as invoke:
+            result=await run_agent('inspect','Inspect mobile menu',{'target':'https://example.org','source_scope':{'page_count':1,'control_count':0}},{'inspect':{}},100)
+        self.assertEqual(result['result']['summary'],'Mobile menu inspected')
+        self.assertEqual(result['result']['inspection_status'],'completed_with_gaps')
+        self.assertTrue(any('Laya must review the latest browser evidence' in str(m.get('content','')) for m in invoke.await_args_list[3].args[1]))
+        self.assertEqual(result['laya_checkpoints'][0]['action'],'finish_with_gaps')
+
     async def test_inspect_preserves_final_report_when_scope_remains(self):
         from smoke_test.agent_runtime import AgentTools
         async def fake_probe(self,args):
@@ -160,24 +196,27 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ProviderFailure,'independent patch review'):
                 await run_agent('verify','Review patch',{'findings':[{'title':'Overflow'}],'changes':[{'path':'style.css'}]},{'verify':{}},100)
 
-    async def test_repeated_tool_requests_force_a_bounded_final_answer(self):
+    async def test_repeated_idempotent_reads_reuse_results_without_closing_tools(self):
         plan=plan_response()
         repeated=response([call('get_task_context',ident='2'),call('get_task_context',ident='3')])
         final=response(text='{"summary":"completed with retrieved evidence","issues":[]}')
         with patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan,repeated,final])) as invoke:
             result=await run_agent('inspect','Inspect evidence',{'stage':'test'},{'inspect':{}},100)
         self.assertEqual(result['result']['summary'],'completed with retrieved evidence')
-        self.assertIsNone(invoke.await_args_list[2].kwargs['tools'])
-        self.assertTrue(any('already completed' in str(m.get('content','')) for m in invoke.await_args_list[2].args[1]))
+        self.assertIsNotNone(invoke.await_args_list[2].kwargs['tools'])
+        tool_results=[m["content"] for m in invoke.await_args_list[2].args[1] if m.get("role")=="tool" and m.get("name")=="get_task_context"]
+        self.assertEqual(len(tool_results),2)
+        self.assertEqual(tool_results[0],tool_results[1])
 
     async def test_tool_calls_are_not_executed_once_the_loop_is_closed(self):
         plan=plan_response()
-        repeated=response([call('get_task_context',ident='2'),call('get_task_context',ident='3')])
-        late=response([call('record_candidate_finding',{'title':'Late','severity':'high','area':'UI','reproduction_steps':['step'],'expected':'a','actual':'b','evidence':'c','confidence':0.5},ident='4')])
+        candidate={'title':'Repeated','severity':'high','area':'UI','reproduction_steps':['step'],'expected':'a','actual':'b','evidence':'c','confidence':0.5}
+        repeated=response([call('record_candidate_finding',candidate,ident='2'),call('record_candidate_finding',candidate,ident='3'),call('record_candidate_finding',candidate,ident='4')])
+        late=response([call('record_candidate_finding',{'title':'Late','severity':'high','area':'UI','reproduction_steps':['step'],'expected':'a','actual':'b','evidence':'c','confidence':0.5},ident='5')])
         final=response(text='{"summary":"closed","issues":[]}')
         with patch('smoke_test.providers.invoke_agent',new=AsyncMock(side_effect=[plan,repeated,late,final])) as invoke:
             result=await run_agent('inspect','Inspect evidence',{'stage':'test'},{'inspect':{}},100)
-        self.assertEqual(result['result']['issues'],[])
+        self.assertEqual([issue['title'] for issue in result['result']['issues']],['Repeated'])
         self.assertTrue(any('Tool use is closed' in str(m.get('content','')) for m in invoke.await_args_list[3].args[1]))
         self.assertEqual([x['status'] for x in result['trace']][-1],'rejected')
 

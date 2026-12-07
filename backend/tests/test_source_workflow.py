@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from smoke_test.source_workflow import decide, parse_json, ready, safe_file
+from smoke_test.source_workflow import decide, normalize_scope_coverage, parse_json, ready, safe_file
 
 
 class SourceWorkflowUnitTests(unittest.TestCase):
@@ -71,3 +71,25 @@ class ScopeCompletionGateTests(unittest.TestCase):
         coverage["remaining_gaps"] = []
         coverage["viewport_combinations_tested"] = 0
         self.assertFalse(_coverage_complete({"scope_coverage": coverage}, scope))
+
+    def test_coverage_normalizes_list_counts_and_string_notes(self):
+        from smoke_test.source_workflow import _coverage_complete
+        raw = {
+            "routes_discovered": ["/", "/contact"], "routes_tested": ["/", "/contact"],
+            "routes_blocked": [], "routes_not_applicable": [],
+            "components_discovered": ["menu"], "components_exercised": ["menu"],
+            "components_blocked": [], "components_not_applicable": [],
+            "state_transitions_tested": ["menu opened"],
+            "viewport_combinations_tested": [{"width": 375}, {"width": 1280}],
+            "remaining_gaps": "none", "coverage_notes": "Mobile menu checked.",
+        }
+        coverage = normalize_scope_coverage(raw)
+        self.assertEqual(coverage["routes_discovered"], 2)
+        self.assertEqual(coverage["components_exercised"], 1)
+        self.assertEqual(coverage["viewport_combinations_tested"], 2)
+        self.assertEqual(coverage["coverage_notes"], ["Mobile menu checked."])
+        self.assertTrue(_coverage_complete({"scope_coverage": raw}, {"page_count": 2, "control_count": 1}))
+        raw["remaining_gaps"] = "No further gaps - all discovered features were dispositioned."
+        self.assertTrue(_coverage_complete({"scope_coverage": raw}, {"page_count": 2, "control_count": 1}))
+        raw["remaining_gaps"] = "Keyboard behavior still needs review."
+        self.assertFalse(_coverage_complete({"scope_coverage": raw}, {"page_count": 2, "control_count": 1}))

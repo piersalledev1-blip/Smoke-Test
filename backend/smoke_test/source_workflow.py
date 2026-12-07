@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 from typing import Any
 
-from .main import BROWSER_SEMAPHORE, WORKSPACES, connect, get_key, get_run, record_provider_usage, record_agent_capability, record_run_event, save_run
+from .main import BROWSER_SEMAPHORE, WORKSPACES, connect, get_key, get_run, record_provider_usage, record_agent_capability, record_run_event, save_progress_summary, save_run
 from .scope_inventory import build_scope
 
 TEXT_EXTS = {".html", ".htm", ".css", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte", ".json", ".svg", ".txt", ".md"}
@@ -25,7 +25,7 @@ VERIFY_PROMPT = """You are an independent reviewer. Do not trust the repair agen
 
 def event(run_id: str, phase: str, message: str, details: dict[str, Any] | None = None) -> None:
     record_run_event(run_id, phase, message, details or {})
-    save_run(run_id, summary=message)
+    save_progress_summary(run_id, message)
 
 
 def routes() -> dict[str, Any]:
@@ -74,19 +74,62 @@ def safe_file(root: Path, relative: str) -> Path:
     return target
 
 
+_COVERAGE_COUNT_KEYS = (
+    "routes_discovered", "routes_tested", "routes_blocked", "routes_not_applicable",
+    "components_discovered", "components_exercised", "components_blocked", "components_not_applicable",
+    "state_transitions_tested", "viewport_combinations_tested",
+)
+
+
+def _count_disposition(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, (list, tuple, set, dict)):
+        return len(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return 0
+
+
+def normalize_scope_coverage(value: Any) -> dict[str, Any]:
+    """Normalize common model count/list/prose variants into the report schema."""
+    raw = value if isinstance(value, dict) else {}
+    coverage = {key: _count_disposition(raw.get(key, 0)) for key in _COVERAGE_COUNT_KEYS}
+    gaps = raw.get("remaining_gaps", [])
+    if gaps is None:
+        gaps = []
+    elif isinstance(gaps, str):
+        gap_text=gaps.strip()
+        normalized_gap=gap_text.lower()
+        if normalized_gap in {"", "none", "no", "n/a", "null", "[]", "no remaining gaps", "no gaps"} or normalized_gap.startswith(("no further gap", "no remaining gap", "no gaps")):
+            gaps=[]
+        else:
+            gaps=[gap_text]
+    elif isinstance(gaps, (tuple, set)):
+        gaps = list(gaps)
+    elif not isinstance(gaps, list):
+        gaps = [f"Coverage returned an unsupported remaining_gaps value ({type(gaps).__name__})."]
+    coverage["remaining_gaps"] = [str(item).strip() for item in gaps if str(item).strip()]
+    notes = raw.get("coverage_notes", [])
+    if isinstance(notes, str):
+        notes = [notes] if notes.strip() else []
+    elif not isinstance(notes, list):
+        notes = [str(notes)] if notes else []
+    coverage["coverage_notes"] = [str(item).strip() for item in notes if str(item).strip()]
+    return coverage
+
+
 def _coverage_complete(inspection: dict[str, Any], source_scope: dict[str, Any]) -> bool:
-    coverage = inspection.get("scope_coverage") if isinstance(inspection, dict) else None
-    if not isinstance(coverage, dict):
-        return False
+    coverage = normalize_scope_coverage(inspection.get("scope_coverage") if isinstance(inspection, dict) else None)
     def number(key: str) -> int:
-        value = coverage.get(key, 0)
-        return value if isinstance(value, int) and value >= 0 else 0
-    routes = max(number("routes_discovered"), int(source_scope.get("page_count", 0) or 0))
-    components = max(number("components_discovered"), int(source_scope.get("control_count", 0) or 0))
+        return coverage[key]
+    routes = max(number("routes_discovered"), _count_disposition(source_scope.get("page_count", 0)))
+    components = max(number("components_discovered"), _count_disposition(source_scope.get("control_count", 0)))
     route_dispositions = number("routes_tested") + number("routes_blocked") + number("routes_not_applicable")
     component_dispositions = number("components_exercised") + number("components_blocked") + number("components_not_applicable")
-    gaps = coverage.get("remaining_gaps", [])
-    return route_dispositions >= routes and component_dispositions >= components and number("viewport_combinations_tested") >= 2 and (components == 0 or number("state_transitions_tested") >= 1) and isinstance(gaps, list) and not gaps
+    return route_dispositions >= routes and component_dispositions >= components and number("viewport_combinations_tested") >= 2 and (components == 0 or number("state_transitions_tested") >= 1) and not coverage["remaining_gaps"]
 
 
 def parse_json(text: str) -> dict[str, Any]:
@@ -158,8 +201,13 @@ async def ask(run_id: str, role: str, system: str, payload: dict[str, Any], rout
     try:
         payload={**payload,"run_id":run_id}
         outcome=await run_agent(role, system, payload, route_map, tokens, on_event=agent_event)
-        record_provider_usage(role,outcome["provider"],outcome["model"],"success",outcome.get("usage"))
-        record_agent_capability(role,outcome["provider"],outcome["model"])
+        result=outcome.get("result",{})
+        partial=bool(isinstance(result,dict) and result.get("inspection_status")=="needs_human")
+        record_provider_usage(role,outcome["provider"],outcome["model"],"error" if partial else "success",outcome.get("usage"),error=result.get("provider_error") if partial else None)
+        if partial:
+            event(run_id,"agent_partial",f"{role.title()} returned an incomplete assessment",{"provider":outcome["provider"],"model":outcome["model"]})
+        else:
+            record_agent_capability(role,outcome["provider"],outcome["model"])
         for checkpoint in outcome.get("laya_checkpoints",[]):
             report.setdefault("laya_decisions",[]).append({"stage":"adaptive_exploration_checkpoint",**checkpoint})
         report.setdefault("agent_activity",[]).append({"agent":role,"provider":outcome["provider"],"model":outcome["model"],"tool_steps":outcome["steps"],"plan":outcome["plan"],"tools":[x["tool"] for x in outcome["trace"]],"browser_probes":outcome.get("browser_probes",[]),"laya_checkpoints":outcome.get("laya_checkpoints",[])})
@@ -169,8 +217,11 @@ async def ask(run_id: str, role: str, system: str, payload: dict[str, Any], rout
         save_run(run_id,report_json=json.dumps(report))
         return outcome["result"]
     except ProviderFailure as exc:
-        entry=route_map.get(role,{}).get("primary",{})
-        record_provider_usage(role,entry.get("provider","router"),entry.get("model","unknown"),"error",error=str(exc))
+        last_attempt=next((item for item in reversed(exc.attempts) if item.get("status")=="failed"),None)
+        primary=route_map.get(role,{}).get("primary",{})
+        provider=(last_attempt or {}).get("provider") or (exc.provider if exc.provider!="router" else primary.get("provider","router"))
+        model=(last_attempt or {}).get("model") or primary.get("model","unknown")
+        record_provider_usage(role,provider,model,"error",error=str(exc))
         raise
 
 
@@ -375,7 +426,8 @@ async def _run_source_project(run_id: str) -> None:
             report["laya_recovery_attempts"]=attempts+1;report["workflow"].update({"status":"queued","stage":"laya_retry"})
             save_run(run_id,status="queued",summary="Laya approved one visible local-copy retry.",report_json=json.dumps(report))
             event(run_id,"retry","Laya approved one local-copy retry after reviewing the error.")
-            asyncio.create_task(run_source_project(run_id));return
+            from .main import _spawn_background_task
+            _spawn_background_task(run_source_project(run_id),"source-retry:"+run_id);return
         report["workflow"].update({"status":"needs_human" if recovery.get("action")=="needs_human" else "failed","stage":"error","reason":str(exc)[:1000]})
         event(run_id, "finding", "Source workflow stopped", {"error": str(exc)[:700]})
         save_run(run_id, status="blocked" if recovery.get("action")=="needs_human" else "failed", summary="Source workflow stopped: " + str(exc)[:350], findings_count=len(report.get("findings", [])), report_json=json.dumps(report))
